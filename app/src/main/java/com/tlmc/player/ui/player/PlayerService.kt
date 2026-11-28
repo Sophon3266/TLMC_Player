@@ -23,10 +23,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.tlmc.player.R
 import com.tlmc.player.data.model.TrackRecord
 import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.data.repository.LibraryManager
 import com.tlmc.player.data.repository.WebDavRepository
+import com.tlmc.player.util.ArtworkUtils
 import com.tlmc.player.util.FileUtils
 import com.tlmc.player.util.FlacCueExtractor
 import com.tlmc.player.util.FlacMetadata
@@ -84,12 +86,17 @@ class PlayerService : MediaSessionService() {
         override fun run() {
             mediaSession?.player?.let { player ->
                 savePlaybackState(player)
-                // 播放中定期刷新通知进度（Media3 默认通知不会随位置持续更新）
-                if (player.isPlaying) {
-                    refreshNotification()
-                }
             }
             handler.postDelayed(this, SAVE_PROGRESS_INTERVAL_MS)
+        }
+    }
+    private val notificationProgressRunnable = object : Runnable {
+        override fun run() {
+            val session = mediaSession ?: return
+            if (session.player.isPlaying) {
+                notificationProvider.refreshProgress(session)
+                handler.postDelayed(this, NOTIFICATION_PROGRESS_INTERVAL_MS)
+            }
         }
     }
     private var skipNextAutomaticPositionRestore = false
@@ -101,7 +108,15 @@ class PlayerService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
 
-        notificationProvider = PlayerMediaNotificationProvider(this)
+        // 使用纯 Media3 DefaultMediaNotificationProvider 子类维护标准 MediaStyle 前台通知，
+        // 避免混用旧版 MediaStyle 或 RemoteViews 影响系统识别。
+        notificationProvider = PlayerMediaNotificationProvider(
+            context = this,
+            channelId = MEDIA_NOTIFICATION_CHANNEL_ID,
+            channelNameResId = R.string.media_notification_channel_name
+        ).apply {
+            setSmallIcon(R.drawable.ic_music)
+        }
         setMediaNotificationProvider(notificationProvider)
 
         val config = configManager.getConfig()
@@ -200,6 +215,7 @@ class PlayerService : MediaSessionService() {
                     clearCompletedPositionForIndex(player, oldPosition.mediaItemIndex)
                 }
                 savePlaybackState(player)
+                mediaSession?.let { notificationProvider.refreshProgress(it) }
             }
 
             @OptIn(UnstableApi::class)
@@ -215,6 +231,7 @@ class PlayerService : MediaSessionService() {
                         resetPlaybackRecovery()
                         requestArtwork(player)
                         requestFlacMetadata(player)
+                        mediaSession?.let { notificationProvider.refreshProgress(it) }
                     }
                     Player.STATE_BUFFERING -> {
                         // 切轨/网络波动时通常几秒；超时仍未恢复则重建播放源
@@ -234,6 +251,7 @@ class PlayerService : MediaSessionService() {
 
             @OptIn(UnstableApi::class)
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.removeCallbacks(notificationProgressRunnable)
                 if (isPlaying) {
                     audioEqualizer.attach(player.audioSessionId)
                     resetPlaybackRecovery()
@@ -245,17 +263,20 @@ class PlayerService : MediaSessionService() {
                             }
                         }
                     }
+                    handler.postDelayed(notificationProgressRunnable, NOTIFICATION_PROGRESS_INTERVAL_MS)
+                } else {
+                    mediaSession?.let { notificationProvider.refreshProgress(it) }
                 }
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
                 saveQueueState(player)
-                refreshNotification()
+                mediaSession?.let { notificationProvider.refreshProgress(it) }
             }
 
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
                 saveQueueState(player)
-                refreshNotification()
+                mediaSession?.let { notificationProvider.refreshProgress(it) }
             }
         })
 
@@ -312,6 +333,7 @@ class PlayerService : MediaSessionService() {
     override fun onDestroy() {
         artworkScope.cancel()
         handler.removeCallbacks(saveProgressRunnable)
+        handler.removeCallbacks(notificationProgressRunnable)
         handler.removeCallbacks(recoveryRunnable)
         handler.removeCallbacks(bufferingWatchdog)
         mediaSession?.run {
@@ -379,20 +401,6 @@ class PlayerService : MediaSessionService() {
     }
 
     /**
-     * 主动刷新通知：播放顺序图标与播放进度不在 Media3 默认的通知刷新事件里。
-     */
-    private fun refreshNotification() {
-        val session = mediaSession ?: return
-        notificationProvider.refresh(session)
-    }
-
-    private fun resetPlaybackRecovery() {
-        playbackRecoveryAttempts = 0
-        handler.removeCallbacks(recoveryRunnable)
-        handler.removeCallbacks(bufferingWatchdog)
-    }
-
-    /**
      * 处理通知栏“播放顺序”按钮：顺序 → 列表循环 → 单曲循环 → 随机 → 顺序。
      */
     private fun cyclePlayOrder(player: Player) {
@@ -416,6 +424,12 @@ class PlayerService : MediaSessionService() {
         } catch (_: Exception) {
             // 忽略不支持该命令的播放器状态
         }
+    }
+
+    private fun resetPlaybackRecovery() {
+        playbackRecoveryAttempts = 0
+        handler.removeCallbacks(recoveryRunnable)
+        handler.removeCallbacks(bufferingWatchdog)
     }
 
     // ==================== Artwork ====================
@@ -482,10 +496,12 @@ class PlayerService : MediaSessionService() {
 
     private suspend fun loadArtwork(mediaItem: MediaItem, key: String): ByteArray? {
         val mediaId = mediaItem.mediaId
-        if (mediaId.startsWith("content://") || mediaId.startsWith("file://")) {
-            return extractEmbeddedArtwork(Uri.parse(mediaId))
+        val rawBytes = if (mediaId.startsWith("content://") || mediaId.startsWith("file://")) {
+            extractEmbeddedArtwork(Uri.parse(mediaId))
+        } else {
+            loadRemoteCover(key.removePrefix("remote:"))
         }
-        return loadRemoteCover(key.removePrefix("remote:"))
+        return ArtworkUtils.compressArtwork(rawBytes)
     }
 
     private fun extractEmbeddedArtwork(uri: Uri): ByteArray? {
@@ -818,7 +834,9 @@ class PlayerService : MediaSessionService() {
 
     companion object {
         const val ACTION_UPDATE_AUDIO_FOCUS = "com.tlmc.player.ACTION_UPDATE_AUDIO_FOCUS"
+        private const val MEDIA_NOTIFICATION_CHANNEL_ID = "tlmc_media_playback"
         private const val SAVE_PROGRESS_INTERVAL_MS = 5_000L
+        private const val NOTIFICATION_PROGRESS_INTERVAL_MS = 1_000L
         private const val POSITION_RESTORE_MAX_CURRENT_MS = 1_000L
         private const val POSITION_RESTORE_END_MARGIN_MS = 5_000L
         private const val MAX_PLAYBACK_RECOVERY_ATTEMPTS = 3

@@ -1,20 +1,17 @@
 package com.tlmc.player.ui.player
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Parcelable
+import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CommandButton
@@ -26,24 +23,22 @@ import com.tlmc.player.R
 import com.tlmc.player.util.ArtworkUtils
 
 /**
- * 播放通知：在默认 Media3 通知基础上补充：
- * - 锁屏公开可见的独立通知渠道、标题/艺术家/专辑与大图标
- * - 自定义通知布局（含进度条，解决 MediaStyle 不渲染 setProgress 的问题）
- * - 播放顺序（顺序/列表循环/单曲循环/随机）切换按钮
- *
- * 通知中的进度与播放顺序图标通过 [refresh] 主动重建并更新，避免 Media3 默认只在
- * 播放状态/元数据变化时才刷新通知的问题。
+ * 基于纯 Media3 [DefaultMediaNotificationProvider] 的紧凑型媒体通知提供者：
+ * - 保留 Media3 原生 MediaStyle 与 MediaSession.Token（不混用旧版 androidx.media:media）
+ * - 按钮采用 上一首 / 快退15秒 / 播放暂停 / 快进30秒 / 下一首
+ * - 挂载紧凑自定义 RemoteViews 进度条，供不支持 MediaStyle 原生进度条的系统通知栏展示
  */
 @OptIn(UnstableApi::class)
 class PlayerMediaNotificationProvider(
-    context: Context
+    context: Context,
+    channelId: String,
+    channelNameResId: Int
 ) : DefaultMediaNotificationProvider(
     context,
-    DefaultMediaNotificationProvider.NotificationIdProvider { NOTIFICATION_ID },
-    CHANNEL_ID,
-    R.string.media_notification_channel_name
+    NotificationIdProvider { NOTIFICATION_ID },
+    channelId,
+    channelNameResId
 ) {
-
     private val appContext = context.applicationContext
 
     private var lastSession: MediaSession? = null
@@ -52,7 +47,7 @@ class PlayerMediaNotificationProvider(
     private var cachedArtworkBitmap: Bitmap? = null
 
     private val fallbackLargeIcon: Bitmap by lazy(LazyThreadSafetyMode.NONE) {
-        val size = (48 * appContext.resources.displayMetrics.density).toInt().coerceAtLeast(48)
+        val size = (40 * appContext.resources.displayMetrics.density).toInt().coerceAtLeast(40)
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         runCatching {
             val drawable = appContext.packageManager.getApplicationIcon(appContext.applicationInfo)
@@ -63,10 +58,6 @@ class PlayerMediaNotificationProvider(
         bitmap
     }
 
-    init {
-        ensurePublicChannel()
-    }
-
     override fun getMediaButtons(
         session: MediaSession,
         playerCommands: Player.Commands,
@@ -74,41 +65,68 @@ class PlayerMediaNotificationProvider(
         showPauseButton: Boolean
     ): ImmutableList<CommandButton> {
         val buttons = ImmutableList.builder<CommandButton>()
+
         if (playerCommands.containsAny(
                 Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                 Player.COMMAND_SEEK_TO_PREVIOUS
             )
         ) {
             buttons.add(
-                playerButton(
-                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-                    R.drawable.ic_previous,
-                    "上一首"
-                )
+                CommandButton.Builder()
+                    .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .setIconResId(R.drawable.ic_previous)
+                    .setDisplayName("上一首")
+                    .setExtras(compactExtras(0))
+                    .build()
             )
         }
+
+        if (playerCommands.contains(Player.COMMAND_SEEK_BACK)) {
+            buttons.add(
+                CommandButton.Builder()
+                    .setPlayerCommand(Player.COMMAND_SEEK_BACK)
+                    .setIconResId(R.drawable.ic_replay_15)
+                    .setDisplayName("快退15秒")
+                    .build()
+            )
+        }
+
         if (playerCommands.contains(Player.COMMAND_PLAY_PAUSE)) {
             buttons.add(
-                playerButton(
-                    Player.COMMAND_PLAY_PAUSE,
-                    if (showPauseButton) R.drawable.ic_pause else R.drawable.ic_play,
-                    if (showPauseButton) "暂停" else "播放"
-                )
+                CommandButton.Builder()
+                    .setPlayerCommand(Player.COMMAND_PLAY_PAUSE)
+                    .setIconResId(if (showPauseButton) R.drawable.ic_pause else R.drawable.ic_play)
+                    .setDisplayName(if (showPauseButton) "暂停" else "播放")
+                    .setExtras(compactExtras(1))
+                    .build()
             )
         }
+
+        if (playerCommands.contains(Player.COMMAND_SEEK_FORWARD)) {
+            buttons.add(
+                CommandButton.Builder()
+                    .setPlayerCommand(Player.COMMAND_SEEK_FORWARD)
+                    .setIconResId(R.drawable.ic_forward_30)
+                    .setDisplayName("快进30秒")
+                    .build()
+            )
+        }
+
         if (playerCommands.containsAny(
                 Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                 Player.COMMAND_SEEK_TO_NEXT
             )
         ) {
             buttons.add(
-                playerButton(
-                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                    R.drawable.ic_next,
-                    "下一首"
-                )
+                CommandButton.Builder()
+                    .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .setIconResId(R.drawable.ic_next)
+                    .setDisplayName("下一首")
+                    .setExtras(compactExtras(2))
+                    .build()
             )
         }
+
         return buttons.build()
     }
 
@@ -121,150 +139,43 @@ class PlayerMediaNotificationProvider(
         lastSession = mediaSession
         lastActionFactory = actionFactory
 
-        val player = mediaSession.player
-        applyProgress(builder, player)
-
-        val artwork = if (player.isCommandAvailable(Player.COMMAND_GET_METADATA)) {
-            artworkBitmap(player.mediaMetadata.artworkData)
-        } else {
-            null
-        }
-        builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        builder.setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-        builder.setLargeIcon(artwork ?: fallbackLargeIcon)
-        if (player.isCommandAvailable(Player.COMMAND_GET_METADATA)) {
-            player.mediaMetadata.albumTitle?.let { builder.setSubText(it) }
-        }
-
-        val views = buildCustomViews(
-            mediaSession,
-            actionFactory,
-            player
-        )
-        builder.setCustomContentView(views)
-        builder.setCustomBigContentView(views)
-
-        val compactViewIndices = super.addNotificationActions(
+        val compactIndices = super.addNotificationActions(
             mediaSession,
             mediaButtons,
             builder,
             actionFactory
         )
-        builder.addAction(
-            NotificationCompat.Action(
-                orderIconRes(player),
-                "播放顺序",
-                playOrderPendingIntent()
-            )
-        )
-        return compactViewIndices
+
+        val views = buildCustomViews(mediaSession, actionFactory, mediaSession.player)
+        builder.setShowWhen(false)
+        builder.setOnlyAlertOnce(true)
+        builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        builder.setCustomContentView(views)
+        builder.setCustomBigContentView(views)
+
+        return compactIndices
     }
 
     /**
-     * 主动重建并更新通知：用于播放顺序切换（图标）和播放中的进度刷新。
+     * 播放中定期刷新通知中的进度条。
      */
-    fun refresh(session: MediaSession) {
+    fun refreshProgress(session: MediaSession) {
         val actionFactory = lastActionFactory ?: return
         if (lastSession !== session) return
-
-        val player = session.player
-        // 通知已被系统移除且未在播放时，不要重新弹出来
-        if (!isNotificationActive() && !player.playWhenReady) return
+        if (!isNotificationActive()) return
 
         try {
-            val notification = buildRefreshedNotification(session, actionFactory)
-            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
+            val notification = createNotification(
+                session,
+                ImmutableList.of(),
+                actionFactory
+            ) { updated ->
+                postNotification(updated)
+            }
+            postNotification(notification)
         } catch (_: Exception) {
-            // 通知刷新失败不应影响播放
+            // 通知刷新失败不影响播放
         }
-    }
-
-    /**
-     * 重新构建完整通知（含新的按钮图标），避免复用旧 Builder 导致播放顺序图标不更新。
-     */
-    private fun buildRefreshedNotification(
-        session: MediaSession,
-        actionFactory: MediaNotification.ActionFactory
-    ): Notification {
-        val player = session.player
-        val metadata = if (player.isCommandAvailable(Player.COMMAND_GET_METADATA)) {
-            player.mediaMetadata
-        } else {
-            null
-        }
-        val views = buildCustomViews(session, actionFactory, player)
-        val showPause = player.playWhenReady && player.playbackState != Player.STATE_ENDED
-
-        val builder = NotificationCompat.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_music)
-            .setContentTitle(
-                metadata?.title?.toString()?.ifEmpty { "未知曲目" } ?: "未知曲目"
-            )
-            .setContentText(
-                metadata?.artist?.toString()
-                    ?: metadata?.albumTitle?.toString()
-                    ?: ""
-            )
-            .setSubText(metadata?.albumTitle?.toString())
-            .setLargeIcon(
-                artworkBitmap(metadata?.artworkData) ?: fallbackLargeIcon
-            )
-            .setContentIntent(session.sessionActivity)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setOnlyAlertOnce(true)
-            .setOngoing(false)
-            .setShowWhen(false)
-            .setCustomContentView(views)
-            .setCustomBigContentView(views)
-            .setStyle(MediaStyle().setShowActionsInCompactView(0, 1, 2))
-
-        applyProgress(builder, player)
-
-        builder.addAction(
-            NotificationCompat.Action(
-                R.drawable.ic_previous,
-                "上一首",
-                actionFactory.createMediaActionPendingIntent(
-                    session,
-                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM.toLong()
-                )
-            )
-        )
-        builder.addAction(
-            NotificationCompat.Action(
-                if (showPause) R.drawable.ic_pause else R.drawable.ic_play,
-                if (showPause) "暂停" else "播放",
-                actionFactory.createMediaActionPendingIntent(
-                    session,
-                    Player.COMMAND_PLAY_PAUSE.toLong()
-                )
-            )
-        )
-        builder.addAction(
-            NotificationCompat.Action(
-                R.drawable.ic_next,
-                "下一首",
-                actionFactory.createMediaActionPendingIntent(
-                    session,
-                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM.toLong()
-                )
-            )
-        )
-        builder.addAction(
-            NotificationCompat.Action(
-                orderIconRes(player),
-                "播放顺序",
-                playOrderPendingIntent()
-            )
-        )
-
-        val notification = builder.build()
-        val token = session.getSessionCompatToken().token
-        if (token is Parcelable) {
-            notification.extras.putParcelable(Notification.EXTRA_MEDIA_SESSION, token)
-        }
-        return notification
     }
 
     private fun buildCustomViews(
@@ -320,10 +231,24 @@ class PlayerMediaNotificationProvider(
             )
         )
         views.setOnClickPendingIntent(
+            R.id.notificationSeekBack,
+            actionFactory.createMediaActionPendingIntent(
+                session,
+                Player.COMMAND_SEEK_BACK.toLong()
+            )
+        )
+        views.setOnClickPendingIntent(
             R.id.notificationPlayPause,
             actionFactory.createMediaActionPendingIntent(
                 session,
                 Player.COMMAND_PLAY_PAUSE.toLong()
+            )
+        )
+        views.setOnClickPendingIntent(
+            R.id.notificationSeekForward,
+            actionFactory.createMediaActionPendingIntent(
+                session,
+                Player.COMMAND_SEEK_FORWARD.toLong()
             )
         )
         views.setOnClickPendingIntent(
@@ -336,38 +261,6 @@ class PlayerMediaNotificationProvider(
         views.setOnClickPendingIntent(R.id.notificationOrder, playOrderPendingIntent())
 
         return views
-    }
-
-    private fun applyProgress(builder: NotificationCompat.Builder, player: Player) {
-        val duration = player.duration
-        if (duration <= 0L) return
-        val max = duration.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val position = player.currentPosition
-            .coerceIn(0L, duration)
-            .coerceAtMost(max.toLong())
-            .toInt()
-        builder.setProgress(max, position, false)
-    }
-
-    private fun artworkBitmap(data: ByteArray?): Bitmap? {
-        if (data == null) return null
-        if (data === cachedArtworkData) return cachedArtworkBitmap
-        val bitmap = ArtworkUtils.decodeArtwork(data)
-        cachedArtworkData = data
-        cachedArtworkBitmap = bitmap
-        return bitmap
-    }
-
-    private fun playerButton(
-        command: Int,
-        iconRes: Int,
-        label: String
-    ): CommandButton {
-        return CommandButton.Builder()
-            .setPlayerCommand(command)
-            .setIconResId(iconRes)
-            .setDisplayName(label)
-            .build()
     }
 
     private fun playOrderPendingIntent(): PendingIntent {
@@ -390,35 +283,42 @@ class PlayerMediaNotificationProvider(
         }
     }
 
+    private fun artworkBitmap(data: ByteArray?): Bitmap? {
+        if (data == null) return null
+        if (data === cachedArtworkData) return cachedArtworkBitmap
+        val bitmap = ArtworkUtils.decodeArtwork(data)
+        cachedArtworkData = data
+        cachedArtworkBitmap = bitmap
+        return bitmap
+    }
+
+    private fun postNotification(mediaNotification: MediaNotification) {
+        try {
+            NotificationManagerCompat.from(appContext)
+                .notify(mediaNotification.notificationId, mediaNotification.notification)
+        } catch (_: SecurityException) {
+            // 缺少通知权限时忽略
+        }
+    }
+
     private fun isNotificationActive(): Boolean {
         return try {
             appContext.getSystemService(NotificationManager::class.java)
                 ?.activeNotifications
                 ?.any { it.id == NOTIFICATION_ID } == true
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
-    private fun ensurePublicChannel() {
-        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            appContext.getString(R.string.media_notification_channel_name),
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            setShowBadge(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            setSound(null, null)
-            enableVibration(false)
+    private fun compactExtras(index: Int): Bundle {
+        return Bundle().apply {
+            putInt(COMMAND_KEY_COMPACT_VIEW_INDEX, index)
         }
-        manager.createNotificationChannel(channel)
     }
 
     companion object {
         const val ACTION_CYCLE_PLAY_ORDER = "com.tlmc.player.CYCLE_PLAY_ORDER"
-        private const val CHANNEL_ID = "tlmc_playback"
         private const val NOTIFICATION_ID = 1001
     }
 }

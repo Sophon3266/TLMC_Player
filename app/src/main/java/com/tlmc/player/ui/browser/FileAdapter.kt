@@ -36,6 +36,19 @@ class FileAdapter(
             }
         }
 
+    // 当前目录中匹配的专辑封面图片路径（folder/album/cover 等），供同目录音频文件复用缩略图
+    private var directoryCoverPath: String? = null
+
+    override fun submitList(list: List<WebDavFile>?) {
+        directoryCoverPath = list?.let { FolderCoverLoader.findPreferredCover(it)?.path }
+        super.submitList(list)
+    }
+
+    override fun submitList(list: List<WebDavFile>?, commitCallback: Runnable?) {
+        directoryCoverPath = list?.let { FolderCoverLoader.findPreferredCover(it)?.path }
+        super.submitList(list, commitCallback)
+    }
+
     override fun getItemViewType(position: Int): Int {
         return if (isGridMode) VIEW_TYPE_GRID else VIEW_TYPE_LIST
     }
@@ -68,6 +81,7 @@ class FileAdapter(
         private val fileName: TextView = itemView.findViewById(R.id.fileName)
         private val fileSize: TextView = itemView.findViewById(R.id.fileSize)
         private var coverJob: Job? = null
+        private var boundPath: String? = null
 
         fun cancelCoverJob() {
             coverJob?.cancel()
@@ -76,8 +90,10 @@ class FileAdapter(
 
         fun bind(file: WebDavFile) {
             cancelCoverJob()
+            boundPath = file.path
 
             fileName.text = file.name
+            fileIcon.scaleType = ImageView.ScaleType.FIT_CENTER
             fileIcon.setImageResource(FileUtils.getFileIcon(file))
             fileIcon.visibility = View.VISIBLE
             folderCover?.visibility = View.GONE
@@ -106,22 +122,32 @@ class FileAdapter(
             itemView.setOnClickListener { onFileClick(file) }
             itemView.setOnLongClickListener { onFileLongClick(file) }
 
-            if (file.isDirectory) {
-                val expectedPath = file.path
+            val expectedPath = file.path
+            val audioCoverPath = if (file.isAudio) directoryCoverPath else null
+            if (file.isDirectory || file.isImage || audioCoverPath != null) {
                 coverJob = coroutineScope.launch {
-                    val coverFile = folderCoverLoader.getCoverFile(expectedPath) ?: return@launch
-                    if (adapterPosition == RecyclerView.NO_POSITION) return@launch
+                    val thumbFile = when {
+                        file.isDirectory -> folderCoverLoader.getCoverFile(expectedPath)
+                        file.isImage -> folderCoverLoader.getImageThumbnailFile(expectedPath)
+                        audioCoverPath != null -> folderCoverLoader.getImageThumbnailFile(audioCoverPath)
+                        else -> null
+                    } ?: return@launch
+
+                    if (boundPath != expectedPath || bindingAdapterPosition == RecyclerView.NO_POSITION) {
+                        return@launch
+                    }
                     if (folderCover != null) {
                         folderCover.visibility = View.VISIBLE
                         fileIcon.visibility = View.GONE
                         Glide.with(folderCover)
-                            .load(coverFile)
+                            .load(thumbFile)
                             .centerCrop()
                             .into(folderCover)
                     } else {
                         fileIcon.imageTintList = null
+                        fileIcon.scaleType = ImageView.ScaleType.CENTER_CROP
                         Glide.with(fileIcon)
-                            .load(coverFile)
+                            .load(thumbFile)
                             .centerCrop()
                             .into(fileIcon)
                     }

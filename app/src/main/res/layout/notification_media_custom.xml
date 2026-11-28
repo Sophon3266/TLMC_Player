@@ -3,7 +3,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="10dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -13,15 +14,15 @@
 
         <ImageView
             android:id="@+id/notificationArtwork"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
             android:contentDescription="封面"
             android:scaleType="centerCrop" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="10dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -32,14 +33,14 @@
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/notification_text_primary"
-                android:textSize="16sp"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/notificationArtist"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="1dp"
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:textColor="@color/notification_text_secondary"
@@ -53,8 +54,8 @@
         android:id="@+id/notificationProgress"
         style="@android:style/Widget.ProgressBar.Horizontal"
         android:layout_width="match_parent"
-        android:layout_height="4dp"
-        android:layout_marginTop="10dp"
+        android:layout_height="3dp"
+        android:layout_marginTop="6dp"
         android:indeterminate="false"
         android:max="1000"
         android:progress="0"
@@ -64,50 +65,78 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="4dp"
         android:gravity="center"
         android:orientation="horizontal">
 
         <ImageButton
             android:id="@+id/notificationPrev"
-            android:layout_width="52dp"
-            android:layout_height="44dp"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
             android:background="@android:color/transparent"
             android:contentDescription="上一首"
-            android:padding="10dp"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_previous"
             android:tint="@color/notification_icon_tint" />
 
         <ImageButton
+            android:id="@+id/notificationSeekBack"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:contentDescription="快退15秒"
+            android:padding="7dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_replay_15"
+            android:tint="@color/notification_icon_tint" />
+
+        <ImageButton
             android:id="@+id/notificationPlayPause"
-            android:layout_width="52dp"
-            android:layout_height="44dp"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
             android:background="@android:color/transparent"
             android:contentDescription="播放或暂停"
-            android:padding="10dp"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_play"
             android:tint="@color/notification_icon_tint" />
 
         <ImageButton
+            android:id="@+id/notificationSeekForward"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:contentDescription="快进30秒"
+            android:padding="7dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_forward_30"
+            android:tint="@color/notification_icon_tint" />
+
+        <ImageButton
             android:id="@+id/notificationNext"
-            android:layout_width="52dp"
-            android:layout_height="44dp"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
             android:background="@android:color/transparent"
             android:contentDescription="下一首"
-            android:padding="10dp"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_next"
             android:tint="@color/notification_icon_tint" />
 
         <ImageButton
             android:id="@+id/notificationOrder"
-            android:layout_width="52dp"
-            android:layout_height="44dp"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
             android:background="@android:color/transparent"
             android:contentDescription="播放顺序"
-            android:padding="10dp"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_sequential"
             android:tint="@color/notification_icon_tint" />

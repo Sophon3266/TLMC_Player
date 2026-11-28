@@ -20,7 +20,7 @@ class ConfigManager @Inject constructor(
         private const val KEY_AUDIO_QUEUE_STATE = "audio_queue_state"
         private const val KEY_AUDIO_POSITION_PREFIX = "audio_pos_"
         private const val KEY_EQUALIZER_STATE = "equalizer_state"
-        private const val KEY_PARALLEL_AUDIO_PLAYBACK = "parallel_audio_playback"
+        private const val KEY_PARALLEL_AUDIO_PLAYBACK = "parallel_audio_playback_v2"
         private const val KEY_GRID_VIEW = "browser_grid_view"
         private const val KEY_LIBRARY_GRID_VIEW = "library_grid_view"
         private const val KEY_OFFLINE_DIR_PATH = "offline_dir_path"
@@ -208,7 +208,7 @@ class ConfigManager @Inject constructor(
     }
 
     fun isParallelAudioPlayback(): Boolean {
-        return prefs.getBoolean(KEY_PARALLEL_AUDIO_PLAYBACK, true)
+        return prefs.getBoolean(KEY_PARALLEL_AUDIO_PLAYBACK, false)
     }
 
     fun setParallelAudioPlayback(enabled: Boolean) {

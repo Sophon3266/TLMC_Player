@@ -63,7 +63,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="开启后与其他应用混音播放；关闭后其他应用发声时自动暂停"
+            android:text="开启后与其他应用混音播放（不申请音频焦点，可能导致系统/华为播控中心无法识别）；关闭后正常接入系统播控中心"
             android:textAppearance="?attr/textAppearanceLabelSmall"
             android:textColor="?attr/colorOnSurfaceVariant" />
 
