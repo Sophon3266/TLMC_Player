@@ -21,6 +21,7 @@ import androidx.media3.session.MediaSession
 import com.google.common.collect.ImmutableList
 import com.tlmc.player.R
 import com.tlmc.player.util.ArtworkUtils
+import java.util.Locale
 
 /**
  * 基于纯 Media3 [DefaultMediaNotificationProvider] 的紧凑型媒体通知提供者：
@@ -207,13 +208,16 @@ class PlayerMediaNotificationProvider(
 
         val duration = player.duration
         if (duration > 0L) {
-            val progress = (player.currentPosition.coerceIn(0L, duration) * 1000L / duration)
+            val position = player.currentPosition.coerceIn(0L, duration)
+            val progress = (position * 1000L / duration)
                 .toInt()
                 .coerceIn(0, 1000)
             views.setProgressBar(R.id.notificationProgress, 1000, progress, false)
-            views.setViewVisibility(R.id.notificationProgress, View.VISIBLE)
+            views.setTextViewText(R.id.notificationCurrentTime, formatTime(position))
+            views.setTextViewText(R.id.notificationDuration, formatTime(duration))
+            views.setViewVisibility(R.id.notificationProgressRow, View.VISIBLE)
         } else {
-            views.setViewVisibility(R.id.notificationProgress, View.GONE)
+            views.setViewVisibility(R.id.notificationProgressRow, View.GONE)
         }
 
         val showPause = player.playWhenReady && player.playbackState != Player.STATE_ENDED
@@ -314,6 +318,18 @@ class PlayerMediaNotificationProvider(
     private fun compactExtras(index: Int): Bundle {
         return Bundle().apply {
             putInt(COMMAND_KEY_COMPACT_VIEW_INDEX, index)
+        }
+    }
+
+    private fun formatTime(ms: Long): String {
+        val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
         }
     }
 
