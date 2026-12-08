@@ -753,23 +753,49 @@ class BrowserActivity : AppCompatActivity() {
                             playTrackRecords(selected, 0)
                         }
                     }
-                    .setNeutralButton("添加到播放列表") { _, _ ->
+                    .setNeutralButton("更多操作") { _, _ ->
                         val selected = tracks.filterIndexed { index, _ -> checked[index] }
                         if (selected.isEmpty()) {
                             Toast.makeText(this@BrowserActivity, "请至少选择一首曲目", Toast.LENGTH_SHORT).show()
                             return@setNeutralButton
                         }
-                        val controller = mediaController
-                        if (controller != null) {
-                            controller.addMediaItems(selected.map { it.toMediaItem() })
-                            if (controller.playbackState == Player.STATE_IDLE) {
-                                controller.prepare()
+                        val actions = arrayOf("加入播放列表", "红心收藏所选", "添加到自定义歌单")
+                        MaterialAlertDialogBuilder(this@BrowserActivity)
+                            .setTitle("已选 ${selected.size} 首曲目")
+                            .setItems(actions) { _, which ->
+                                when (which) {
+                                    0 -> {
+                                        val controller = mediaController
+                                        if (controller != null) {
+                                            controller.addMediaItems(selected.map { it.toMediaItem() })
+                                            if (controller.playbackState == Player.STATE_IDLE) {
+                                                controller.prepare()
+                                            }
+                                            updateMiniPlayerVisibility()
+                                            Toast.makeText(
+                                                this@BrowserActivity,
+                                                "已添加 ${selected.size} 首到播放列表",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            playTrackRecords(selected, 0)
+                                        }
+                                    }
+                                    1 -> PlaylistBatchHelper.favoriteTracks(
+                                        this@BrowserActivity,
+                                        libraryManager,
+                                        selected
+                                    )
+                                    2 -> PlaylistBatchHelper.showAddTracksToPlaylistDialog(
+                                        this@BrowserActivity,
+                                        libraryManager,
+                                        selected,
+                                        "将所选 ${selected.size} 首添加到歌单"
+                                    )
+                                }
                             }
-                            updateMiniPlayerVisibility()
-                            Toast.makeText(this@BrowserActivity, "已添加 ${selected.size} 首到播放列表", Toast.LENGTH_SHORT).show()
-                        } else {
-                            playTrackRecords(selected, 0)
-                        }
+                            .setNegativeButton("取消", null)
+                            .show()
                     }
                     .setNegativeButton("取消", null)
                     .show()
