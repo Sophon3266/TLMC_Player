@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.tlmc.player.BuildConfig
 import com.tlmc.player.R
 import com.tlmc.player.data.alist.AlistClient
 import com.tlmc.player.data.model.ServerType
@@ -81,7 +82,7 @@ class PlayerService : MediaSessionService() {
     private var lastRecordedHistoryKey: String? = null
 
     private var mediaSession: MediaSession? = null
-    private lateinit var notificationProvider: PlayerMediaNotificationProvider
+    private var notificationProvider: PlayerMediaNotificationProvider? = null
     private val artworkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val artworkCache = HashMap<String, ByteArray?>()
     private val artworkLoading = HashSet<String>()
@@ -101,8 +102,8 @@ class PlayerService : MediaSessionService() {
     private val notificationProgressRunnable = object : Runnable {
         override fun run() {
             val session = mediaSession ?: return
-            if (session.player.isPlaying) {
-                notificationProvider.refreshProgress(session)
+            if (BuildConfig.ENABLE_NOTIFICATIONS && session.player.isPlaying) {
+                notificationProvider?.refreshProgress(session)
                 handler.postDelayed(this, NOTIFICATION_PROGRESS_INTERVAL_MS)
             }
         }
@@ -116,16 +117,19 @@ class PlayerService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
 
-        // 使用纯 Media3 DefaultMediaNotificationProvider 子类维护标准 MediaStyle 前台通知，
-        // 避免混用旧版 MediaStyle 或 RemoteViews 影响系统识别。
-        notificationProvider = PlayerMediaNotificationProvider(
-            context = this,
-            channelId = MEDIA_NOTIFICATION_CHANNEL_ID,
-            channelNameResId = R.string.media_notification_channel_name
-        ).apply {
-            setSmallIcon(R.drawable.ic_music)
+        if (BuildConfig.ENABLE_NOTIFICATIONS) {
+            // 使用纯 Media3 DefaultMediaNotificationProvider 子类维护标准 MediaStyle 前台通知，
+            // 避免混用旧版 MediaStyle 或 RemoteViews 影响系统识别。
+            val provider = PlayerMediaNotificationProvider(
+                context = this,
+                channelId = MEDIA_NOTIFICATION_CHANNEL_ID,
+                channelNameResId = R.string.media_notification_channel_name
+            ).apply {
+                setSmallIcon(R.drawable.ic_music)
+            }
+            notificationProvider = provider
+            setMediaNotificationProvider(provider)
         }
-        setMediaNotificationProvider(notificationProvider)
 
         // Create dynamic host-aware OkHttpClient for media streaming
         val authenticatedClient = okHttpClient.newBuilder()
@@ -272,7 +276,7 @@ class PlayerService : MediaSessionService() {
                     clearCompletedPositionForIndex(player, oldPosition.mediaItemIndex)
                 }
                 savePlaybackState(player)
-                mediaSession?.let { notificationProvider.refreshProgress(it) }
+                mediaSession?.let { notificationProvider?.refreshProgress(it) }
             }
 
             @OptIn(UnstableApi::class)
@@ -288,7 +292,7 @@ class PlayerService : MediaSessionService() {
                         resetPlaybackRecovery()
                         requestArtwork(player)
                         requestFlacMetadata(player)
-                        mediaSession?.let { notificationProvider.refreshProgress(it) }
+                        mediaSession?.let { notificationProvider?.refreshProgress(it) }
                     }
                     Player.STATE_BUFFERING -> {
                         // 切轨/网络波动时通常几秒；超时仍未恢复则重建播放源
@@ -320,20 +324,22 @@ class PlayerService : MediaSessionService() {
                             }
                         }
                     }
-                    handler.postDelayed(notificationProgressRunnable, NOTIFICATION_PROGRESS_INTERVAL_MS)
+                    if (BuildConfig.ENABLE_NOTIFICATIONS) {
+                        handler.postDelayed(notificationProgressRunnable, NOTIFICATION_PROGRESS_INTERVAL_MS)
+                    }
                 } else {
-                    mediaSession?.let { notificationProvider.refreshProgress(it) }
+                    mediaSession?.let { notificationProvider?.refreshProgress(it) }
                 }
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
                 saveQueueState(player)
-                mediaSession?.let { notificationProvider.refreshProgress(it) }
+                mediaSession?.let { notificationProvider?.refreshProgress(it) }
             }
 
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
                 saveQueueState(player)
-                mediaSession?.let { notificationProvider.refreshProgress(it) }
+                mediaSession?.let { notificationProvider?.refreshProgress(it) }
             }
         })
 
@@ -359,6 +365,13 @@ class PlayerService : MediaSessionService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        if (!BuildConfig.ENABLE_NOTIFICATIONS) {
+            return
+        }
+        super.onUpdateNotification(session, startInForegroundRequired)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

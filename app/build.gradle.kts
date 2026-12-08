@@ -37,12 +37,32 @@ android {
         }
     }
 
-    buildTypes {
-        release {
-            isMinifyEnabled = false
+    flavorDimensions += "variant"
+
+    productFlavors {
+        create("tlmc") {
+            dimension = "variant"
+            applicationId = "com.tlmc.player"
+            versionCode = 10100
+            versionName = "1.1.0"
+            buildConfigField("boolean", "ENABLE_NOTIFICATIONS", "true")
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+        create("hwFlavor") {
+            dimension = "variant"
+            applicationId = "com.luna.music"
+            versionCode = 10600
+            versionName = "1.6.0"
+            buildConfigField("boolean", "ENABLE_NOTIFICATIONS", "false")
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -61,6 +81,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 }
 

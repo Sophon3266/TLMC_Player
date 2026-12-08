@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.tlmc.player.BuildConfig
 import com.tlmc.player.R
 import com.tlmc.player.ui.browser.BrowserActivity
 
@@ -56,6 +57,7 @@ object DownloadNotificationHelper {
     }
 
     fun cancel(context: Context, notificationId: Int) {
+        if (!BuildConfig.ENABLE_NOTIFICATIONS) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.cancel(notificationId)
     }
@@ -125,6 +127,7 @@ object DownloadNotificationHelper {
     private fun notificationIdRequestCode(): Int = 2000
 
     private fun canPostNotifications(context: Context): Boolean {
+        if (!BuildConfig.ENABLE_NOTIFICATIONS) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
         return ContextCompat.checkSelfPermission(
             context,

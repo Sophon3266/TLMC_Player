@@ -42,6 +42,7 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputLayout
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import com.tlmc.player.BuildConfig
 import com.tlmc.player.R
 import com.tlmc.player.data.model.PlayMode
 import com.tlmc.player.data.model.ServerConfig
@@ -197,6 +198,7 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun requestNotificationPermission() {
+        if (!BuildConfig.ENABLE_NOTIFICATIONS) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 100)
         }
