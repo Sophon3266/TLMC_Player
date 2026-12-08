@@ -4,6 +4,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.tlmc.player.data.alist.CloudflareChallengeException
 import com.tlmc.player.data.model.ServerConfig
 import com.tlmc.player.data.model.TrackRecord
 import com.tlmc.player.data.model.WebDavFile
@@ -44,6 +45,9 @@ class BrowserViewModel @Inject constructor(
     private val _error = MutableLiveData<String?>()
     val error: LiveData<String?> = _error
 
+    private val _cloudflareChallengeUrl = MutableLiveData<String?>()
+    val cloudflareChallengeUrl: LiveData<String?> = _cloudflareChallengeUrl
+
     private val pathHistory = mutableListOf<String>()
 
     // Search
@@ -81,7 +85,11 @@ class BrowserViewModel @Inject constructor(
                 }
                 _currentPath.value = path
             }.onFailure { e ->
-                _error.value = "加载失败: ${e.message}"
+                if (e is CloudflareChallengeException) {
+                    _cloudflareChallengeUrl.value = e.challengeUrl
+                } else {
+                    _error.value = "加载失败: ${e.message}"
+                }
             }
 
             _isLoading.value = false
@@ -103,7 +111,11 @@ class BrowserViewModel @Inject constructor(
                     _files.value = files
                     _directoryFiles.value = files
                 }.onFailure { e ->
-                    _error.value = "加载失败: ${e.message}"
+                    if (e is CloudflareChallengeException) {
+                        _cloudflareChallengeUrl.value = e.challengeUrl
+                    } else {
+                        _error.value = "加载失败: ${e.message}"
+                    }
                 }
                 _isLoading.value = false
             }
@@ -395,6 +407,24 @@ class BrowserViewModel @Inject constructor(
 
     fun saveConfig(config: ServerConfig) {
         configManager.saveConfig(config)
+    }
+
+    fun switchSource(config: ServerConfig) {
+        configManager.saveConfig(config)
+        repository.clearSourceCaches()
+        pathHistory.clear()
+        _files.value = emptyList()
+        _directoryFiles.value = emptyList()
+        _currentPath.value = "/"
+        loadDirectory("/")
+    }
+
+    fun clearCloudflareChallenge() {
+        _cloudflareChallengeUrl.value = null
+    }
+
+    fun onWebViewVerified(url: String) {
+        repository.onWebViewVerified(url)
     }
 
     fun clearError() {

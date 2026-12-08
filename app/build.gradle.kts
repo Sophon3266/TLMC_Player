@@ -22,8 +22,8 @@ android {
         applicationId = "com.tlmc.player"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10016
-        versionName = "1.0.16"
+        versionCode = 10100
+        versionName = "1.1.0"
     }
 
     signingConfigs {

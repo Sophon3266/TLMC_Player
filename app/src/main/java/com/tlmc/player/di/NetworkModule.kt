@@ -6,6 +6,8 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.common.util.UnstableApi
+import com.tlmc.player.data.alist.AlistClient
+import com.tlmc.player.data.alist.AlistWebViewBridge
 import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.data.webdav.WebDavClient
 import dagger.Module
@@ -68,6 +70,16 @@ object NetworkModule {
         configManager: ConfigManager
     ): WebDavClient {
         return WebDavClient(okHttpClient, configManager)
+    }
+
+    @Provides
+    @Singleton
+    fun provideAlistClient(
+        okHttpClient: OkHttpClient,
+        configManager: ConfigManager,
+        webViewBridge: AlistWebViewBridge
+    ): AlistClient {
+        return AlistClient(okHttpClient, configManager, webViewBridge)
     }
 }
 

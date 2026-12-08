@@ -3,6 +3,7 @@ package com.tlmc.player.data.repository
 import android.content.SharedPreferences
 import androidx.media3.common.C
 import com.tlmc.player.data.model.ServerConfig
+import com.tlmc.player.data.model.ServerType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
@@ -17,6 +18,9 @@ class ConfigManager @Inject constructor(
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_USERNAME = "username"
         private const val KEY_PASSWORD = "password"
+        private const val KEY_SERVER_TYPE = "server_type"
+        private const val KEY_SERVER_NAME = "server_name"
+        private const val KEY_WEBVIEW_USER_AGENT = "webview_user_agent"
         private const val KEY_AUDIO_QUEUE_STATE = "audio_queue_state"
         private const val KEY_AUDIO_POSITION_PREFIX = "audio_pos_"
         private const val KEY_EQUALIZER_STATE = "equalizer_state"
@@ -55,10 +59,15 @@ class ConfigManager @Inject constructor(
     )
 
     fun getConfig(): ServerConfig {
+        val default = ServerConfig()
+        val typeName = prefs.getString(KEY_SERVER_TYPE, default.type.name)
+        val type = ServerType.entries.firstOrNull { it.name == typeName } ?: ServerType.WEBDAV
         return ServerConfig(
-            url = prefs.getString(KEY_SERVER_URL, ServerConfig().url) ?: ServerConfig().url,
-            username = prefs.getString(KEY_USERNAME, ServerConfig().username) ?: ServerConfig().username,
-            password = prefs.getString(KEY_PASSWORD, ServerConfig().password) ?: ServerConfig().password
+            url = prefs.getString(KEY_SERVER_URL, default.url) ?: default.url,
+            username = prefs.getString(KEY_USERNAME, default.username) ?: default.username,
+            password = prefs.getString(KEY_PASSWORD, default.password) ?: default.password,
+            type = type,
+            name = prefs.getString(KEY_SERVER_NAME, default.name) ?: default.name
         )
     }
 
@@ -67,7 +76,22 @@ class ConfigManager @Inject constructor(
             .putString(KEY_SERVER_URL, config.url)
             .putString(KEY_USERNAME, config.username)
             .putString(KEY_PASSWORD, config.password)
+            .putString(KEY_SERVER_TYPE, config.type.name)
+            .putString(KEY_SERVER_NAME, config.name)
             .apply()
+    }
+
+    fun getWebViewUserAgent(): String? {
+        return prefs.getString(KEY_WEBVIEW_USER_AGENT, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun setWebViewUserAgent(ua: String?) {
+        val trimmed = ua?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(KEY_WEBVIEW_USER_AGENT).apply()
+        } else {
+            prefs.edit().putString(KEY_WEBVIEW_USER_AGENT, trimmed).apply()
+        }
     }
 
     fun isConfigured(): Boolean {

@@ -18,6 +18,8 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -37,11 +39,13 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.textfield.TextInputLayout
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.tlmc.player.R
 import com.tlmc.player.data.model.PlayMode
 import com.tlmc.player.data.model.ServerConfig
+import com.tlmc.player.data.model.ServerType
 import com.tlmc.player.data.model.TrackRecord
 import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.repository.ConfigManager
@@ -327,7 +331,8 @@ class BrowserActivity : AppCompatActivity() {
         }
 
         viewModel.currentPath.observe(this) { path ->
-            supportActionBar?.subtitle = if (path == "/") "Root" else path
+            val sourceName = viewModel.getConfig().displayName
+            supportActionBar?.subtitle = if (path == "/") "$sourceName · Root" else "$sourceName · $path"
             updateBreadcrumb(path)
         }
 
@@ -335,6 +340,23 @@ class BrowserActivity : AppCompatActivity() {
             error?.let {
                 Toast.makeText(this, it, Toast.LENGTH_LONG).show()
                 viewModel.clearError()
+            }
+        }
+
+        viewModel.cloudflareChallengeUrl.observe(this) { challengeUrl ->
+            challengeUrl?.let { url ->
+                viewModel.clearCloudflareChallenge()
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("需要网页验证")
+                    .setMessage("当前在线播放源触发了 Cloudflare 人机验证，请在内置浏览器完成验证后继续。")
+                    .setPositiveButton("去验证") { _, _ ->
+                        showCloudflareVerifyDialog(this, url, configManager) {
+                            viewModel.onWebViewVerified(url)
+                            viewModel.refresh()
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
         }
 
@@ -1406,6 +1428,10 @@ class BrowserActivity : AppCompatActivity() {
                 openLocalAudio.launch(arrayOf("audio/*"))
                 true
             }
+            R.id.action_switch_source -> {
+                showSwitchSourceDialog()
+                true
+            }
             R.id.action_settings -> {
                 showSettingsDialog()
                 true
@@ -1414,17 +1440,68 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun showSwitchSourceDialog() {
+        val currentConfig = viewModel.getConfig()
+        val presets = ServerConfig.PRESETS
+        val labels = presets.map { preset ->
+            "${preset.displayName} (${preset.url})"
+        }.toTypedArray()
+
+        val checkedIndex = presets.indexOfFirst {
+            it.type == currentConfig.type &&
+                it.url.trimEnd('/').equals(currentConfig.url.trimEnd('/'), ignoreCase = true)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("切换在线播放源")
+            .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
+                val selected = presets[which]
+                dialog.dismiss()
+                folderCoverLoader.clearMemoryCache()
+                viewModel.switchSource(selected)
+                Toast.makeText(this, "已切换到 ${selected.displayName}", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("高级设置") { _, _ ->
+                showSettingsDialog()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun showSettingsDialog() {
         val dialogView = layoutInflater.inflate(R.layout.dialog_settings, null)
         val config = viewModel.getConfig()
 
+        val btnPresetWebDav = dialogView.findViewById<Button>(R.id.btnPresetWebDav)
+        val btnPresetAlist = dialogView.findViewById<Button>(R.id.btnPresetAlist)
+        val rgServerType = dialogView.findViewById<RadioGroup>(R.id.rgServerType)
+        val rbWebDav = dialogView.findViewById<RadioButton>(R.id.rbWebDav)
+        val rbAlist = dialogView.findViewById<RadioButton>(R.id.rbAlist)
+        val tilUsername = dialogView.findViewById<TextInputLayout>(R.id.tilUsername)
+        val tilPassword = dialogView.findViewById<TextInputLayout>(R.id.tilPassword)
         val urlEdit = dialogView.findViewById<EditText>(R.id.editUrl)
         val usernameEdit = dialogView.findViewById<EditText>(R.id.editUsername)
         val passwordEdit = dialogView.findViewById<EditText>(R.id.editPassword)
+        val btnWebViewVerify = dialogView.findViewById<Button>(R.id.btnWebViewVerify)
         val parallelSwitch = dialogView.findViewById<MaterialSwitch>(R.id.switchParallelPlayback)
         val offlinePathText = dialogView.findViewById<TextView>(R.id.tvOfflinePath)
         val changeOfflinePathBtn = dialogView.findViewById<Button>(R.id.btnChangeOfflinePath)
         val storageBtn = dialogView.findViewById<Button>(R.id.btnStorageManagement)
+
+        var selectedName = config.name
+
+        fun updateTypeUi(isAlist: Boolean) {
+            tilUsername.hint = if (isAlist) "用户名（游客模式可留空）" else "用户名"
+            tilPassword.hint = if (isAlist) "密码（游客模式可留空）" else "密码"
+            btnWebViewVerify.visibility = if (isAlist) View.VISIBLE else View.GONE
+        }
+
+        if (config.isAlist) {
+            rbAlist.isChecked = true
+        } else {
+            rbWebDav.isChecked = true
+        }
+        updateTypeUi(config.isAlist)
 
         urlEdit.setText(config.url)
         usernameEdit.setText(config.username)
@@ -1433,17 +1510,56 @@ class BrowserActivity : AppCompatActivity() {
         offlinePathText.text = offlineManager.getOfflineLocationDisplay()
         pendingOfflinePathText = offlinePathText
 
+        rgServerType.setOnCheckedChangeListener { _, checkedId ->
+            updateTypeUi(checkedId == R.id.rbAlist)
+        }
+
+        btnPresetWebDav.setOnClickListener {
+            val preset = ServerConfig.PRESET_WEBDAV
+            selectedName = preset.name
+            rbWebDav.isChecked = true
+            urlEdit.setText(preset.url)
+            usernameEdit.setText(preset.username)
+            passwordEdit.setText(preset.password)
+        }
+
+        btnPresetAlist.setOnClickListener {
+            val preset = ServerConfig.PRESET_ALIST
+            selectedName = preset.name
+            rbAlist.isChecked = true
+            urlEdit.setText(preset.url)
+            usernameEdit.setText(preset.username)
+            passwordEdit.setText(preset.password)
+        }
+
+        btnWebViewVerify.setOnClickListener {
+            val targetUrl = urlEdit.text.toString().trim().ifEmpty { ServerConfig.PRESET_ALIST.url }
+            showCloudflareVerifyDialog(this, targetUrl, configManager) {
+                viewModel.onWebViewVerified(targetUrl)
+                Toast.makeText(this, "网页验证信息已保存", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("设置")
             .setView(dialogView)
             .setPositiveButton("保存") { _, _ ->
+                val newType = if (rbAlist.isChecked) ServerType.ALIST else ServerType.WEBDAV
+                val newUrl = urlEdit.text.toString().trim()
+                val newUsername = usernameEdit.text.toString().trim()
+                val newPassword = passwordEdit.text.toString().trim()
+                val resolvedName = ServerConfig.PRESETS.firstOrNull {
+                    it.type == newType && it.url.trimEnd('/').equals(newUrl.trimEnd('/'), ignoreCase = true)
+                }?.name ?: if (newType == config.type && newUrl == config.url) selectedName else ""
+
                 val newConfig = ServerConfig(
-                    url = urlEdit.text.toString().trim(),
-                    username = usernameEdit.text.toString().trim(),
-                    password = passwordEdit.text.toString().trim()
+                    url = newUrl,
+                    username = newUsername,
+                    password = newPassword,
+                    type = newType,
+                    name = resolvedName
                 )
                 val serverChanged = newConfig != config
-                viewModel.saveConfig(newConfig)
 
                 val parallelEnabled = parallelSwitch.isChecked
                 configManager.setParallelAudioPlayback(parallelEnabled)
@@ -1454,7 +1570,10 @@ class BrowserActivity : AppCompatActivity() {
                 )
 
                 if (serverChanged) {
-                    viewModel.loadDirectory("/")
+                    folderCoverLoader.clearMemoryCache()
+                    viewModel.switchSource(newConfig)
+                } else {
+                    viewModel.saveConfig(newConfig)
                 }
             }
             .setNegativeButton("取消", null)

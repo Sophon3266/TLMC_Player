@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -24,6 +25,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.tlmc.player.R
+import com.tlmc.player.data.alist.AlistClient
+import com.tlmc.player.data.model.ServerType
 import com.tlmc.player.data.model.TrackRecord
 import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.data.repository.LibraryManager
@@ -40,9 +43,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import java.util.Locale
@@ -69,6 +74,9 @@ class PlayerService : MediaSessionService() {
 
     @Inject
     lateinit var libraryManager: LibraryManager
+
+    @Inject
+    lateinit var alistClient: AlistClient
 
     private var lastRecordedHistoryKey: String? = null
 
@@ -119,18 +127,67 @@ class PlayerService : MediaSessionService() {
         }
         setMediaNotificationProvider(notificationProvider)
 
-        val config = configManager.getConfig()
-
-        // Create authenticated OkHttpClient for media streaming
+        // Create dynamic host-aware OkHttpClient for media streaming
         val authenticatedClient = okHttpClient.newBuilder()
             // 媒体流单独使用更短的超时，卡死时尽快失败并触发自动恢复
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("Authorization", Credentials.basic(config.username, config.password))
-                    .build()
+                val request = chain.request()
+                val currentConfig = configManager.getConfig()
+                val configuredHost = currentConfig.url.toHttpUrlOrNull()?.host
+                if (currentConfig.isAlist &&
+                    configuredHost != null &&
+                    request.url.host.equals(configuredHost, ignoreCase = true) &&
+                    request.url.encodedPath.startsWith("/d/")
+                ) {
+                    val resolved = runCatching {
+                        runBlocking { alistClient.resolveRawUrlForDirectUrl(request.url) }
+                    }.getOrNull()
+                    if (!resolved.isNullOrBlank() && resolved != request.url.toString()) {
+                        return@addInterceptor chain.proceed(
+                            request.newBuilder().url(resolved).build()
+                        )
+                    }
+                }
                 chain.proceed(request)
+            }
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                val currentConfig = configManager.getConfig()
+                val configuredHost = currentConfig.url.toHttpUrlOrNull()?.host
+                val builder = request.newBuilder()
+
+                if (configuredHost != null && request.url.host.equals(configuredHost, ignoreCase = true)) {
+                    when (currentConfig.type) {
+                        ServerType.WEBDAV -> {
+                            if (currentConfig.username.isNotBlank() || currentConfig.password.isNotBlank()) {
+                                builder.header(
+                                    "Authorization",
+                                    Credentials.basic(currentConfig.username, currentConfig.password)
+                                )
+                            }
+                        }
+                        ServerType.ALIST -> {
+                            val cookie = runCatching {
+                                CookieManager.getInstance().getCookie(request.url.toString())
+                            }.getOrNull()
+                            if (!cookie.isNullOrBlank()) {
+                                builder.header("Cookie", cookie)
+                            }
+                            val userAgent = configManager.getWebViewUserAgent()
+                            if (!userAgent.isNullOrBlank()) {
+                                builder.header("User-Agent", userAgent)
+                            }
+                            val token = alistClient.getCachedToken()
+                            if (!token.isNullOrBlank()) {
+                                builder.header("Authorization", token)
+                            }
+                        }
+                    }
+                }
+
+                chain.proceed(builder.build())
             }
             .build()
 

@@ -1,6 +1,7 @@
 package com.tlmc.player.data.webdav
 
 import com.tlmc.player.data.model.WebDavFile
+import com.tlmc.player.data.remote.RemoteFileClient
 import com.tlmc.player.data.repository.ConfigManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +26,7 @@ import javax.inject.Singleton
 class WebDavClient @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val configManager: ConfigManager
-) {
+) : RemoteFileClient {
     private val dateFormat = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss z", Locale.US)
 
     private fun getAuthHeader(): String {
@@ -40,7 +41,7 @@ class WebDavClient @Inject constructor(
         return if (cleanPath.isEmpty()) baseUrl else "$baseUrl/$cleanPath"
     }
 
-    suspend fun listFiles(path: String): Result<List<WebDavFile>> = withContext(Dispatchers.IO) {
+    override suspend fun listFiles(path: String): Result<List<WebDavFile>> = withContext(Dispatchers.IO) {
         try {
             val url = buildUrl(path)
             val propfindBody = """<?xml version="1.0" encoding="utf-8"?>
@@ -74,7 +75,7 @@ class WebDavClient @Inject constructor(
         }
     }
 
-    suspend fun downloadFile(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+    override suspend fun downloadFile(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {
             val url = buildUrl(path)
             val request = Request.Builder()
@@ -95,7 +96,7 @@ class WebDavClient @Inject constructor(
         }
     }
 
-    suspend fun downloadFileRange(
+    override suspend fun downloadFileRange(
         path: String,
         startByte: Long,
         endByteInclusive: Long
@@ -152,7 +153,7 @@ class WebDavClient @Inject constructor(
         }
     }
 
-    suspend fun downloadToStream(path: String, outputStream: OutputStream): Result<Unit> =
+    override suspend fun downloadToStream(path: String, outputStream: OutputStream): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 val url = buildUrl(path)
@@ -180,11 +181,11 @@ class WebDavClient @Inject constructor(
             }
         }
 
-    fun getAuthenticatedUrl(path: String): String {
+    override fun getAuthenticatedUrl(path: String): String {
         return buildUrl(path)
     }
 
-    fun getOkHttpClientWithAuth(): OkHttpClient {
+    override fun getOkHttpClientWithAuth(): OkHttpClient {
         return okHttpClient.newBuilder()
             .addInterceptor { chain ->
                 val request = chain.request().newBuilder()
