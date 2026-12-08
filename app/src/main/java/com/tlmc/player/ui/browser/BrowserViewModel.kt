@@ -301,6 +301,47 @@ class BrowserViewModel @Inject constructor(
         return repository.loadEmbeddedFlacCueSheet(flacPath).getOrNull()
     }
 
+    suspend fun loadCueTrackRecords(
+        file: WebDavFile,
+        directoryFiles: List<WebDavFile>,
+        directoryPath: String
+    ): Result<List<TrackRecord>> {
+        return if (file.isCue) {
+            repository.loadCueSheet(file.path).map { cueSheet ->
+                if (cueSheet.tracks.isEmpty()) return@map emptyList()
+                val audioFiles = directoryFiles.filter { !it.isDirectory && it.isAudio }
+                val matchedAudio = audioFiles.firstOrNull {
+                    it.name.equals(cueSheet.file, ignoreCase = true)
+                } ?: audioFiles.firstOrNull {
+                    it.nameWithoutExtension.equals(file.nameWithoutExtension, ignoreCase = true)
+                } ?: audioFiles.singleOrNull()
+                val audioPath = matchedAudio?.path
+                    ?: "${directoryPath.trimEnd('/')}/${cueSheet.file}"
+                cueSheet.toTrackRecords(
+                    audioUri = repository.getFileUrl(audioPath),
+                    keyPrefix = audioPath,
+                    directoryPath = directoryPath,
+                    fallbackAlbumTitle = file.nameWithoutExtension
+                )
+            }
+        } else if (file.extension == "flac") {
+            repository.loadEmbeddedFlacCueSheet(file.path).map { cueSheet ->
+                if (cueSheet == null || cueSheet.tracks.isEmpty()) {
+                    emptyList()
+                } else {
+                    cueSheet.toTrackRecords(
+                        audioUri = repository.getFileUrl(file.path),
+                        keyPrefix = file.path,
+                        directoryPath = directoryPath,
+                        fallbackAlbumTitle = file.nameWithoutExtension
+                    )
+                }
+            }
+        } else {
+            Result.success(emptyList())
+        }
+    }
+
     suspend fun collectDirectoryAudioRecords(dir: WebDavFile): List<com.tlmc.player.data.model.TrackRecord> {
         val visited = HashSet<String>()
         return collectDirectoryAudioRecordsInternal(dir.path, dir.name, visited, depth = 0)

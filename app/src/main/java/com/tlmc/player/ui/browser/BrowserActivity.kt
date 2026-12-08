@@ -637,7 +637,23 @@ class BrowserActivity : AppCompatActivity() {
                     }
                 }
                 .show()
-        } else if (file.isAudio || file.isCue) {
+        } else if (file.isCue || file.extension == "flac") {
+            val options = arrayOf("文件信息", "预览并选择曲目", "添加到播放列表", "立即播放", "下载到本地")
+            MaterialAlertDialogBuilder(this)
+                .setTitle(file.name)
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> showFileInfo(file)
+                        1 -> previewAndSelectCueTracks(file)
+                        2 -> addToPlaylist(file)
+                        3 -> {
+                            if (file.isCue) openPlayerFromCue(file) else playSingleOrEmbeddedCue(file)
+                        }
+                        4 -> downloadFile(file)
+                    }
+                }
+                .show()
+        } else if (file.isAudio) {
             val options = arrayOf("文件信息", "添加到播放列表", "立即播放", "下载到本地")
             MaterialAlertDialogBuilder(this)
                 .setTitle(file.name)
@@ -645,9 +661,7 @@ class BrowserActivity : AppCompatActivity() {
                     when (which) {
                         0 -> showFileInfo(file)
                         1 -> addToPlaylist(file)
-                        2 -> {
-                            if (file.isCue) openPlayerFromCue(file) else playSingleOrEmbeddedCue(file)
-                        }
+                        2 -> playSingleOrEmbeddedCue(file)
                         3 -> downloadFile(file)
                     }
                 }
@@ -686,6 +700,81 @@ class BrowserActivity : AppCompatActivity() {
     private fun startDownload(file: WebDavFile) {
         Toast.makeText(this, "正在下载 ${file.name}...", Toast.LENGTH_SHORT).show()
         viewModel.downloadFileToLocal(file, this)
+    }
+
+    private fun previewAndSelectCueTracks(file: WebDavFile) {
+        val loadingDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(file.name)
+            .setMessage("正在解析曲目列表...")
+            .setCancelable(false)
+            .show()
+
+        lifecycleScope.launch {
+            val result = viewModel.loadCueTrackRecords(
+                file = file,
+                directoryFiles = viewModel.directoryFiles.value.orEmpty(),
+                directoryPath = viewModel.currentPath.value ?: "/"
+            )
+            loadingDialog.dismiss()
+            if (isFinishing || isDestroyed) return@launch
+
+            result.onFailure { e ->
+                Toast.makeText(this@BrowserActivity, "解析失败: ${e.message}", Toast.LENGTH_LONG).show()
+            }.onSuccess { tracks ->
+                if (tracks.isEmpty()) {
+                    Toast.makeText(
+                        this@BrowserActivity,
+                        if (file.isCue) "CUE 文件中没有曲目" else "该 FLAC 没有内嵌 CUE 曲目列表",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@onSuccess
+                }
+
+                val labels = tracks.mapIndexed { idx, track ->
+                    val num = track.trackNumber ?: (idx + 1)
+                    if (track.artist.isNotEmpty()) {
+                        "%02d. %s - %s".format(num, track.title, track.artist)
+                    } else {
+                        "%02d. %s".format(num, track.title)
+                    }
+                }.toTypedArray()
+                val checked = BooleanArray(tracks.size) { false }
+
+                MaterialAlertDialogBuilder(this@BrowserActivity)
+                    .setTitle("${file.nameWithoutExtension} (${tracks.size} 首)")
+                    .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                        checked[which] = isChecked
+                    }
+                    .setPositiveButton("播放所选") { _, _ ->
+                        val selected = tracks.filterIndexed { index, _ -> checked[index] }
+                        if (selected.isEmpty()) {
+                            Toast.makeText(this@BrowserActivity, "请至少选择一首曲目", Toast.LENGTH_SHORT).show()
+                        } else {
+                            playTrackRecords(selected, 0)
+                        }
+                    }
+                    .setNeutralButton("添加到播放列表") { _, _ ->
+                        val selected = tracks.filterIndexed { index, _ -> checked[index] }
+                        if (selected.isEmpty()) {
+                            Toast.makeText(this@BrowserActivity, "请至少选择一首曲目", Toast.LENGTH_SHORT).show()
+                            return@setNeutralButton
+                        }
+                        val controller = mediaController
+                        if (controller != null) {
+                            controller.addMediaItems(selected.map { it.toMediaItem() })
+                            if (controller.playbackState == Player.STATE_IDLE) {
+                                controller.prepare()
+                            }
+                            updateMiniPlayerVisibility()
+                            Toast.makeText(this@BrowserActivity, "已添加 ${selected.size} 首到播放列表", Toast.LENGTH_SHORT).show()
+                        } else {
+                            playTrackRecords(selected, 0)
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
     }
 
     private fun showFileInfo(file: WebDavFile) {

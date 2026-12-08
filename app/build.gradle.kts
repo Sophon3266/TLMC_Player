@@ -43,8 +43,8 @@ android {
         create("tlmc") {
             dimension = "variant"
             applicationId = "com.tlmc.player"
-            versionCode = 10102
-            versionName = "1.1.2"
+            versionCode = 10103
+            versionName = "1.1.3"
             buildConfigField("boolean", "ENABLE_NOTIFICATIONS", "true")
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
@@ -53,8 +53,8 @@ android {
         create("hwFlavor") {
             dimension = "variant"
             applicationId = "com.luna.music"
-            versionCode = 10601
-            versionName = "1.6.1"
+            versionCode = 10602
+            versionName = "1.6.2"
             buildConfigField("boolean", "ENABLE_NOTIFICATIONS", "false")
             signingConfig = signingConfigs.getByName("debug")
         }
