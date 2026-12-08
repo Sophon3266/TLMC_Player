@@ -198,7 +198,6 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun requestNotificationPermission() {
-        if (!BuildConfig.ENABLE_NOTIFICATIONS) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 100)
         }

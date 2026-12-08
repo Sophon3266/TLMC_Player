@@ -1,5 +1,7 @@
 package com.tlmc.player.ui.player
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.media.MediaMetadataRetriever
@@ -9,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -22,8 +25,11 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
 import com.tlmc.player.BuildConfig
 import com.tlmc.player.R
 import com.tlmc.player.data.alist.AlistClient
@@ -129,6 +135,8 @@ class PlayerService : MediaSessionService() {
             }
             notificationProvider = provider
             setMediaNotificationProvider(provider)
+        } else {
+            setMediaNotificationProvider(createMinimalKeepAliveNotificationProvider())
         }
 
         // Create dynamic host-aware OkHttpClient for media streaming
@@ -367,11 +375,56 @@ class PlayerService : MediaSessionService() {
         return mediaSession
     }
 
-    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        if (!BuildConfig.ENABLE_NOTIFICATIONS) {
-            return
+    private fun createMinimalKeepAliveNotificationProvider(): MediaNotification.Provider {
+        return object : MediaNotification.Provider {
+            override fun createNotification(
+                mediaSession: MediaSession,
+                customLayout: ImmutableList<CommandButton>,
+                actionFactory: MediaNotification.ActionFactory,
+                onNotificationChangedCallback: MediaNotification.Provider.Callback
+            ): MediaNotification {
+                val manager = getSystemService(NotificationManager::class.java)
+                if (manager != null && manager.getNotificationChannel(KEEPALIVE_CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        KEEPALIVE_CHANNEL_ID,
+                        "后台播放保活",
+                        NotificationManager.IMPORTANCE_MIN
+                    ).apply {
+                        setShowBadge(false)
+                        setSound(null, null)
+                        enableVibration(false)
+                    }
+                    manager.createNotificationChannel(channel)
+                }
+
+                val contentIntent = PendingIntent.getActivity(
+                    this@PlayerService,
+                    0,
+                    Intent(this@PlayerService, BrowserActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+
+                val notification = NotificationCompat.Builder(this@PlayerService, KEEPALIVE_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_music)
+                    .setContentTitle("正在后台播放")
+                    .setOngoing(true)
+                    .setSilent(true)
+                    .setShowWhen(false)
+                    .setPriority(NotificationCompat.PRIORITY_MIN)
+                    .setContentIntent(contentIntent)
+                    .build()
+
+                return MediaNotification(KEEPALIVE_NOTIFICATION_ID, notification)
+            }
+
+            override fun handleCustomCommand(
+                session: MediaSession,
+                action: String,
+                extras: Bundle
+            ): Boolean = false
         }
-        super.onUpdateNotification(session, startInForegroundRequired)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -905,6 +958,8 @@ class PlayerService : MediaSessionService() {
     companion object {
         const val ACTION_UPDATE_AUDIO_FOCUS = "com.tlmc.player.ACTION_UPDATE_AUDIO_FOCUS"
         private const val MEDIA_NOTIFICATION_CHANNEL_ID = "tlmc_media_playback"
+        private const val KEEPALIVE_CHANNEL_ID = "tlmc_keepalive"
+        private const val KEEPALIVE_NOTIFICATION_ID = 1002
         private const val SAVE_PROGRESS_INTERVAL_MS = 5_000L
         private const val NOTIFICATION_PROGRESS_INTERVAL_MS = 1_000L
         private const val POSITION_RESTORE_MAX_CURRENT_MS = 1_000L
