@@ -4,11 +4,15 @@ import android.content.Context
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.tlmc.player.data.model.CustomPlaylist
+import com.tlmc.player.data.model.ServerConfig
+import com.tlmc.player.data.model.ServerType
 import com.tlmc.player.data.model.TrackRecord
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -18,15 +22,17 @@ import javax.inject.Singleton
  */
 @Singleton
 class LibraryManager @Inject constructor(
-    @ApplicationContext context: Context
+    @ApplicationContext context: Context,
+    private val configManager: ConfigManager
 ) {
     companion object {
         private const val FILE_NAME = "tlmc_library.json"
         private const val MAX_HISTORY_SIZE = 100
     }
 
-    private val storageFile = File(context.filesDir, FILE_NAME)
+    private val appContext = context.applicationContext
     private val lock = Any()
+    private var storageFile: File = resolveStorageFile(configManager.getConfig())
 
     private var favoritesList = mutableListOf<TrackRecord>()
     private var playlistsList = mutableListOf<CustomPlaylist>()
@@ -42,7 +48,41 @@ class LibraryManager @Inject constructor(
     val history: LiveData<List<TrackRecord>> = _history
 
     init {
-        loadFromDisk()
+        synchronized(lock) {
+            loadFromDiskLocked()
+        }
+        publishAll()
+    }
+
+    fun reloadForCurrentSource() {
+        var changed = false
+        synchronized(lock) {
+            val targetFile = resolveStorageFile(configManager.getConfig())
+            if (targetFile.absolutePath != storageFile.absolutePath) {
+                storageFile = targetFile
+                favoritesList = mutableListOf()
+                playlistsList = mutableListOf()
+                historyList = mutableListOf()
+                loadFromDiskLocked()
+                changed = true
+            }
+        }
+        if (changed) {
+            publishAll()
+        }
+    }
+
+    private fun resolveStorageFile(config: ServerConfig): File {
+        val normalizedUrl = config.url.trim().trimEnd('/').lowercase(Locale.ROOT)
+        if (config.type == ServerType.WEBDAV &&
+            (normalizedUrl.isEmpty() || normalizedUrl == "https://dav.thdisc.com")
+        ) {
+            return File(appContext.filesDir, FILE_NAME)
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("${config.type.name}|$normalizedUrl".toByteArray(Charsets.UTF_8))
+        val shortHash = digest.take(8).joinToString("") { "%02x".format(it) }
+        return File(appContext.filesDir, "tlmc_library_$shortHash.json")
     }
 
     fun isFavorite(key: String): Boolean {
@@ -325,29 +365,25 @@ class LibraryManager @Inject constructor(
         return changed
     }
 
-    private fun loadFromDisk() {
-        synchronized(lock) {
-            if (!storageFile.exists()) {
-                publishAll()
-                return
-            }
-            try {
-                val root = JSONObject(storageFile.readText())
-                favoritesList = parseTrackArray(root.optJSONArray("favorites"))
-                historyList = parseTrackArray(root.optJSONArray("history"))
-                val playlistsArr = root.optJSONArray("playlists") ?: JSONArray()
-                playlistsList = buildList {
-                    for (i in 0 until playlistsArr.length()) {
-                        playlistsArr.optJSONObject(i)?.let { CustomPlaylist.fromJson(it)?.let(::add) }
-                    }
-                }.toMutableList()
-            } catch (_: Exception) {
-                favoritesList = mutableListOf()
-                playlistsList = mutableListOf()
-                historyList = mutableListOf()
-            }
+    private fun loadFromDiskLocked() {
+        if (!storageFile.exists()) {
+            return
         }
-        publishAll()
+        try {
+            val root = JSONObject(storageFile.readText())
+            favoritesList = parseTrackArray(root.optJSONArray("favorites"))
+            historyList = parseTrackArray(root.optJSONArray("history"))
+            val playlistsArr = root.optJSONArray("playlists") ?: JSONArray()
+            playlistsList = buildList {
+                for (i in 0 until playlistsArr.length()) {
+                    playlistsArr.optJSONObject(i)?.let { CustomPlaylist.fromJson(it)?.let(::add) }
+                }
+            }.toMutableList()
+        } catch (_: Exception) {
+            favoritesList = mutableListOf()
+            playlistsList = mutableListOf()
+            historyList = mutableListOf()
+        }
     }
 
     private fun parseTrackArray(array: JSONArray?): MutableList<TrackRecord> {

@@ -10,6 +10,7 @@ import com.tlmc.player.data.model.TrackRecord
 import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.model.toTrackRecords
 import com.tlmc.player.data.repository.ConfigManager
+import com.tlmc.player.data.repository.LibraryManager
 import com.tlmc.player.data.repository.WebDavRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +28,8 @@ import kotlinx.coroutines.currentCoroutineContext
 @HiltViewModel
 class BrowserViewModel @Inject constructor(
     private val repository: WebDavRepository,
-    private val configManager: ConfigManager
+    private val configManager: ConfigManager,
+    private val libraryManager: LibraryManager
 ) : ViewModel() {
 
     private val _files = MutableLiveData<List<WebDavFile>>(emptyList())
@@ -412,6 +414,7 @@ class BrowserViewModel @Inject constructor(
     fun switchSource(config: ServerConfig) {
         configManager.saveConfig(config)
         repository.clearSourceCaches()
+        libraryManager.reloadForCurrentSource()
         pathHistory.clear()
         _files.value = emptyList()
         _directoryFiles.value = emptyList()
