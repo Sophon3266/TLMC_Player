@@ -52,5 +52,10 @@
     <color name="notification_icon_tint">#DE000000</color>
     <color name="notification_progress_tint">#DE000000</color>
     <color name="notification_progress_background">#33000000</color>
+
+    <!-- 播放页进度条三层轨道颜色 -->
+    <color name="seekbar_track_bg">#26000000</color>
+    <color name="seekbar_buffer_tint">#666750A4</color>
+    <color name="seekbar_progress_tint">@color/md_theme_primary</color>
 </resources>
 

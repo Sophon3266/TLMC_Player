@@ -311,6 +311,7 @@ class OfflineManager @Inject constructor(
     /** 批量离线下载整个 WebDAV 目录（仅下载音频、CUE 与一张匹配封面图）。 */
     fun downloadDirectory(dir: WebDavFile) {
         downloadJob?.cancel()
+        cancelledBatchFromNotification = false
         downloadJob = scope.launch {
             _downloadProgress.postValue(
                 BatchDownloadProgress(active = true, albumName = dir.name, completed = 0, total = 0)
@@ -368,6 +369,39 @@ class OfflineManager @Inject constructor(
                         .map { sanitizeSegment(it) }
                     if (segments.isEmpty()) continue
 
+                    var lastSampleBytes = 0L
+                    var lastSampleTimeMs = android.os.SystemClock.elapsedRealtime()
+                    val reportBatchProgress: (Long, Long) -> Unit = { downloaded, streamTotal ->
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val deltaMs = (now - lastSampleTimeMs).coerceAtLeast(1L)
+                        val deltaBytes = (downloaded - lastSampleBytes).coerceAtLeast(0L)
+                        val speed = deltaBytes * 1000L / deltaMs
+                        lastSampleBytes = downloaded
+                        lastSampleTimeMs = now
+
+                        val effectiveTotal = if (streamTotal > 0L) streamTotal else remoteFile.size
+                        val filePercent = if (effectiveTotal > 0L) {
+                            ((downloaded * 100L) / effectiveTotal).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
+                        val transferInfo = DownloadNotificationHelper.formatTransferContent(
+                            downloadedBytes = downloaded,
+                            totalBytes = effectiveTotal,
+                            speedBytesPerSec = speed
+                        )
+                        DownloadNotificationHelper.showProgress(
+                            context = context,
+                            notificationId = DownloadNotificationHelper.NOTIFICATION_ID_BATCH,
+                            title = "离线下载：${dir.name}",
+                            content = "($completed/$total) $transferInfo",
+                            progress = completed * 100 + filePercent,
+                            max = total * 100,
+                            indeterminate = false,
+                            expandedText = "进度：$completed / $total\n当前文件：${remoteFile.name}\n传输：$transferInfo"
+                        )
+                    }
+
                     if (treeRoot != null) {
                         var parentDoc: DocumentFile = treeRoot
                         for (i in 0 until segments.lastIndex) {
@@ -380,7 +414,11 @@ class OfflineManager @Inject constructor(
                             val doc = parentDoc.createFile("application/octet-stream", targetName)
                             val outStream = doc?.let { context.contentResolver.openOutputStream(it.uri) }
                             if (outStream != null) {
-                                val result = repository.downloadFileToStream(remoteFile.path, outStream)
+                                val result = repository.downloadFileToStream(
+                                    remoteFile.path,
+                                    outStream,
+                                    reportBatchProgress
+                                )
                                 if (result.isFailure) {
                                     doc.delete()
                                 }
@@ -392,7 +430,8 @@ class OfflineManager @Inject constructor(
                         if (!localFile.exists() || localFile.length() != remoteFile.size) {
                             val result = repository.downloadFileToStream(
                                 remoteFile.path,
-                                FileOutputStream(localFile)
+                                FileOutputStream(localFile),
+                                reportBatchProgress
                             )
                             if (result.isFailure) {
                                 localFile.delete()
@@ -414,8 +453,8 @@ class OfflineManager @Inject constructor(
                         notificationId = DownloadNotificationHelper.NOTIFICATION_ID_BATCH,
                         title = "离线下载：${dir.name}",
                         content = "已完成 $completed / $total：${remoteFile.name}",
-                        progress = completed,
-                        max = total,
+                        progress = completed * 100,
+                        max = total * 100,
                         indeterminate = false
                     )
                 }
@@ -435,12 +474,19 @@ class OfflineManager @Inject constructor(
                     )
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
-                DownloadNotificationHelper.showCompleted(
-                    context = context,
-                    notificationId = DownloadNotificationHelper.NOTIFICATION_ID_BATCH,
-                    title = "离线下载已取消",
-                    content = dir.name
-                )
+                if (cancelledBatchFromNotification) {
+                    DownloadNotificationHelper.cancel(
+                        context,
+                        DownloadNotificationHelper.NOTIFICATION_ID_BATCH
+                    )
+                } else {
+                    DownloadNotificationHelper.showCompleted(
+                        context = context,
+                        notificationId = DownloadNotificationHelper.NOTIFICATION_ID_BATCH,
+                        title = "离线下载已取消",
+                        content = dir.name
+                    )
+                }
                 _downloadProgress.postValue(BatchDownloadProgress(active = false))
                 throw e
             } catch (e: Exception) {
@@ -461,10 +507,45 @@ class OfflineManager @Inject constructor(
         }
     }
 
-    fun cancelDownload() {
+    @Volatile
+    private var cancelledBatchFromNotification: Boolean = false
+
+    @Volatile
+    private var singleDownloadJob: Job? = null
+
+    @Volatile
+    private var singleDownloadCleanup: (() -> Unit)? = null
+
+    fun cancelDownload(fromNotification: Boolean = false) {
+        cancelledBatchFromNotification = fromNotification
         downloadJob?.cancel()
         downloadJob = null
         _downloadProgress.postValue(BatchDownloadProgress(active = false))
+    }
+
+    fun registerSingleDownload(job: Job, onCancelCleanup: () -> Unit) {
+        singleDownloadJob?.cancel()
+        singleDownloadJob = job
+        singleDownloadCleanup = onCancelCleanup
+    }
+
+    fun clearSingleDownload(job: Job) {
+        if (singleDownloadJob === job) {
+            singleDownloadJob = null
+            singleDownloadCleanup = null
+        }
+    }
+
+    fun cancelSingleDownload() {
+        val cleanup = singleDownloadCleanup
+        singleDownloadCleanup = null
+        singleDownloadJob?.cancel()
+        singleDownloadJob = null
+        runCatching { cleanup?.invoke() }
+        DownloadNotificationHelper.cancel(
+            context,
+            DownloadNotificationHelper.NOTIFICATION_ID_SINGLE
+        )
     }
 
     private suspend fun collectDownloadableFiles(path: String): List<WebDavFile> {

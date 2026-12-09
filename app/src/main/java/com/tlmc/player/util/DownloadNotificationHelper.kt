@@ -19,7 +19,7 @@ import com.tlmc.player.ui.browser.BrowserActivity
  */
 object DownloadNotificationHelper {
 
-    private const val CHANNEL_ID = "tlmc_downloads"
+    private const val CHANNEL_ID = "tlmc_downloads_v2"
     private const val CHANNEL_NAME = "文件与离线下载"
     const val NOTIFICATION_ID_BATCH = 2001
     const val NOTIFICATION_ID_SINGLE = 2002
@@ -31,26 +31,41 @@ object DownloadNotificationHelper {
         content: String,
         progress: Int,
         max: Int,
-        indeterminate: Boolean = false
+        indeterminate: Boolean = false,
+        expandedText: String? = null
     ) {
         if (!canPostNotifications(context)) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         ensureChannel(manager)
 
+        val percentSuffix = if (!indeterminate && max > 0) {
+            " (${(progress * 100 / max).coerceIn(0, 100)}%)"
+        } else {
+            ""
+        }
+        val displayTitle = "$title$percentSuffix"
+
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_music)
-            .setContentTitle(title)
+            .setContentTitle(displayTitle)
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setProgress(max, progress, indeterminate)
             .setContentIntent(createContentIntent(context))
             .addAction(
-                0,
+                android.R.drawable.ic_menu_close_clear_cancel,
                 "取消",
                 createCancelIntent(context, notificationId)
             )
+
+        if (!expandedText.isNullOrBlank()) {
+            builder.setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(displayTitle)
+                    .bigText(expandedText)
+            )
+        }
 
         manager.notify(notificationId, builder.build())
     }
@@ -101,7 +116,7 @@ object DownloadNotificationHelper {
         val channel = NotificationChannel(
             CHANNEL_ID,
             CHANNEL_NAME,
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
             setShowBadge(false)
             setSound(null, null)
@@ -123,6 +138,45 @@ object DownloadNotificationHelper {
     }
 
     private fun notificationIdRequestCode(): Int = 2000
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB")
+        var value = bytes.toDouble()
+        var unitIndex = 0
+        while (value >= 1024.0 && unitIndex < units.size - 1) {
+            value /= 1024.0
+            unitIndex++
+        }
+        return if (unitIndex == 0) {
+            "%d B".format(bytes)
+        } else {
+            "%.1f %s".format(value, units[unitIndex])
+        }
+    }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "0 KB/s"
+        return "${formatBytes(bytesPerSec)}/s"
+    }
+
+    fun formatTransferContent(
+        downloadedBytes: Long,
+        totalBytes: Long,
+        speedBytesPerSec: Long
+    ): String {
+        val downloadedText = formatBytes(downloadedBytes)
+        val sizePart = if (totalBytes > 0L) {
+            "$downloadedText / ${formatBytes(totalBytes)}"
+        } else {
+            downloadedText
+        }
+        return if (speedBytesPerSec > 0L) {
+            "$sizePart · ${formatSpeed(speedBytesPerSec)}"
+        } else {
+            sizePart
+        }
+    }
 
     private fun canPostNotifications(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true

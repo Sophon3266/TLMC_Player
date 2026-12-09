@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.LruCache
 import com.tlmc.player.data.model.WebDavFile
+import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.data.repository.OfflineManager
 import com.tlmc.player.data.repository.WebDavRepository
 import com.tlmc.player.util.ArtworkUtils
@@ -29,13 +30,16 @@ import javax.inject.Singleton
 class FolderCoverLoader @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: WebDavRepository,
-    private val offlineManager: OfflineManager
+    private val offlineManager: OfflineManager,
+    private val configManager: ConfigManager
 ) {
     companion object {
         private val COVER_PRIORITY = listOf("folder", "album", "cover", "front", "albumart", "artwork")
         private const val NO_COVER_SENTINEL = "__NO_COVER__"
-        private const val MAX_CONCURRENT_LOOKUPS = 6
+        private const val MAX_WEBDAV_CONCURRENT_LOOKUPS = 6
+        private const val MAX_ALIST_CONCURRENT_LOOKUPS = 2
         private const val THUMBNAIL_MAX_DIMENSION = 320
+        private const val MAX_THUMBNAIL_SOURCE_BYTES = 3L * 1024L * 1024L
 
         /**
          * 从目录文件列表中按优先级查找常见专辑封面图片（folder/album/cover 等）。
@@ -56,7 +60,45 @@ class FolderCoverLoader @Inject constructor(
     private val memoryCache = LruCache<String, String>(512)
     private val imageMemoryCache = LruCache<String, String>(512)
     private val inFlightImages = ConcurrentHashMap<String, CompletableDeferred<File?>>()
-    private val semaphore = Semaphore(MAX_CONCURRENT_LOOKUPS)
+    private val webDavSemaphore = Semaphore(MAX_WEBDAV_CONCURRENT_LOOKUPS)
+    private val alistSemaphore = Semaphore(MAX_ALIST_CONCURRENT_LOOKUPS)
+
+    private fun activeSemaphore(): Semaphore {
+        return if (configManager.getConfig().isAlist) alistSemaphore else webDavSemaphore
+    }
+
+    /**
+     * 快速检查目录封面或图片缩略图是否已有本地缓存（无需发起网络请求）。
+     */
+    fun getCachedCoverIfReady(dirPath: String): File? {
+        val cached = memoryCache.get(dirPath)
+        if (cached == NO_COVER_SENTINEL) return null
+        if (cached != null) {
+            val file = File(cached)
+            if (file.exists()) return file
+        }
+        val diskFile = File(offlineManager.getFolderCoverCacheDir(), "${md5(dirPath)}.img")
+        if (diskFile.exists() && diskFile.length() > 0) {
+            memoryCache.put(dirPath, diskFile.absolutePath)
+            return diskFile
+        }
+        return null
+    }
+
+    fun getCachedImageThumbnailIfReady(imagePath: String): File? {
+        val cached = imageMemoryCache.get(imagePath)
+        if (cached == NO_COVER_SENTINEL) return null
+        if (cached != null) {
+            val file = File(cached)
+            if (file.exists()) return file
+        }
+        val diskFile = File(offlineManager.getFolderCoverCacheDir(), "thumb_${md5(imagePath)}.jpg")
+        if (diskFile.exists() && diskFile.length() > 0) {
+            imageMemoryCache.put(imagePath, diskFile.absolutePath)
+            return diskFile
+        }
+        return null
+    }
 
     suspend fun getCoverFile(dirPath: String): File? {
         val cached = memoryCache.get(dirPath)
@@ -79,7 +121,7 @@ class FolderCoverLoader @Inject constructor(
         }
 
         return withContext(Dispatchers.IO) {
-            semaphore.withPermit {
+            activeSemaphore().withPermit {
                 // 二次检查，避免并发重复请求
                 if (diskFile.exists() && diskFile.length() > 0) {
                     memoryCache.put(dirPath, diskFile.absolutePath)
@@ -87,10 +129,8 @@ class FolderCoverLoader @Inject constructor(
                 }
 
                 val entries = repository.listFiles(dirPath).getOrNull() ?: return@withPermit null
-                val coverEntry = findPreferredCover(entries)
-                    ?: entries.firstOrNull { file -> !file.isDirectory && file.isImage }
-
-                if (coverEntry == null) {
+                val allImages = entries.filter { !it.isDirectory && it.isImage }
+                if (allImages.isEmpty()) {
                     try {
                         noCoverMarker.createNewFile()
                     } catch (_: Exception) {
@@ -100,7 +140,20 @@ class FolderCoverLoader @Inject constructor(
                     return@withPermit null
                 }
 
+                val eligibleImages = allImages.filter {
+                    it.size <= 0L || it.size <= MAX_THUMBNAIL_SOURCE_BYTES
+                }
+                val coverEntry = findPreferredCover(eligibleImages) ?: eligibleImages.firstOrNull()
+                if (coverEntry == null) {
+                    memoryCache.put(dirPath, NO_COVER_SENTINEL)
+                    return@withPermit null
+                }
+
                 val bytes = repository.downloadFile(coverEntry.path).getOrNull()
+                if (bytes != null && bytes.size > MAX_THUMBNAIL_SOURCE_BYTES) {
+                    memoryCache.put(dirPath, NO_COVER_SENTINEL)
+                    return@withPermit null
+                }
                 val thumbBytes = encodeThumbnail(bytes, coverEntry.path)
                 if (thumbBytes != null && thumbBytes.isNotEmpty()) {
                     try {
@@ -117,9 +170,14 @@ class FolderCoverLoader @Inject constructor(
     }
 
     /**
-     * 下载并生成指定 WebDAV 图片文件的缩略图缓存文件（同路径并发请求自动去重，支持 TIFF）。
+     * 下载并生成指定 WebDAV 图片文件的缩略图缓存文件（同路径并发请求自动去重，支持 TIFF；超过 3MB 的图片直接跳过）。
      */
-    suspend fun getImageThumbnailFile(imagePath: String): File? {
+    suspend fun getImageThumbnailFile(imagePath: String, knownSizeBytes: Long = -1L): File? {
+        if (knownSizeBytes > MAX_THUMBNAIL_SOURCE_BYTES) {
+            imageMemoryCache.put(imagePath, NO_COVER_SENTINEL)
+            return null
+        }
+
         val cached = imageMemoryCache.get(imagePath)
         if (cached == NO_COVER_SENTINEL) return null
         if (cached != null) {
@@ -141,12 +199,16 @@ class FolderCoverLoader @Inject constructor(
 
         return try {
             val result = withContext(Dispatchers.IO) {
-                semaphore.withPermit {
+                activeSemaphore().withPermit {
                     if (diskFile.exists() && diskFile.length() > 0) {
                         imageMemoryCache.put(imagePath, diskFile.absolutePath)
                         return@withPermit diskFile
                     }
                     val bytes = repository.downloadFile(imagePath).getOrNull()
+                    if (bytes != null && bytes.size > MAX_THUMBNAIL_SOURCE_BYTES) {
+                        imageMemoryCache.put(imagePath, NO_COVER_SENTINEL)
+                        return@withPermit null
+                    }
                     val thumbBytes = encodeThumbnail(bytes, imagePath)
                     if (thumbBytes != null && thumbBytes.isNotEmpty()) {
                         try {
@@ -171,7 +233,9 @@ class FolderCoverLoader @Inject constructor(
     }
 
     private fun encodeThumbnail(rawBytes: ByteArray?, path: String): ByteArray? {
-        if (rawBytes == null || rawBytes.isEmpty()) return null
+        if (rawBytes == null || rawBytes.isEmpty() || rawBytes.size > MAX_THUMBNAIL_SOURCE_BYTES) {
+            return null
+        }
         ArtworkUtils.compressArtwork(rawBytes, maxDimension = THUMBNAIL_MAX_DIMENSION, quality = 82)
             ?.let { return it }
 

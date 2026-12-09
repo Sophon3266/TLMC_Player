@@ -214,15 +214,18 @@ class AlistWebViewBridge @Inject constructor(
                         TlmcAlistBridge.onTextResult($quotedId, resp.status, errText);
                         return;
                     }
-                    var buf = await resp.arrayBuffer();
-                    var bytes = new Uint8Array(buf);
-                    var chunkSize = 8192;
-                    var binary = '';
-                    for (var i = 0; i < bytes.length; i += chunkSize) {
-                        var slice = bytes.subarray(i, i + chunkSize);
-                        binary += String.fromCharCode.apply(null, slice);
-                    }
-                    TlmcAlistBridge.onTextResult($quotedId, resp.status, btoa(binary));
+                    var blob = await resp.blob();
+                    var reader = new FileReader();
+                    reader.onloadend = function() {
+                        var dataUrl = reader.result || '';
+                        var commaIdx = dataUrl.indexOf(',');
+                        var base64 = commaIdx >= 0 ? dataUrl.substring(commaIdx + 1) : '';
+                        TlmcAlistBridge.onTextResult($quotedId, resp.status, base64);
+                    };
+                    reader.onerror = function() {
+                        TlmcAlistBridge.onError($quotedId, 'FileReader failed: ' + String(reader.error));
+                    };
+                    reader.readAsDataURL(blob);
                 }).catch(function(err) {
                     TlmcAlistBridge.onError($quotedId, String(err));
                 });

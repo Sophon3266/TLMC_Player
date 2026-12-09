@@ -6,4 +6,9 @@
     <color name="notification_icon_tint">#FFFFFFFF</color>
     <color name="notification_progress_tint">#FFFFFFFF</color>
     <color name="notification_progress_background">#33FFFFFF</color>
+
+    <!-- 播放页进度条三层轨道颜色（夜间） -->
+    <color name="seekbar_track_bg">#2EFFFFFF</color>
+    <color name="seekbar_buffer_tint">#66D0BCFF</color>
+    <color name="seekbar_progress_tint">@color/md_theme_dark_primary</color>
 </resources>

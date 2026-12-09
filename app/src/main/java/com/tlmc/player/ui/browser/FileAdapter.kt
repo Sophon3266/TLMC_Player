@@ -36,16 +36,34 @@ class FileAdapter(
             }
         }
 
-    // 当前目录中匹配的专辑封面图片路径（folder/album/cover 等），供同目录音频文件复用缩略图
+    // 当前目录中匹配的专辑封面图片路径与大小（folder/album/cover 等），供同目录音频文件复用缩略图
     private var directoryCoverPath: String? = null
+    private var directoryCoverSize: Long = -1L
+
+    /**
+     * 快速滚动时设为 true，暂停发起新的网络封面拉取（已命中本地缓存的仍立即展示）。
+     */
+    var isScrollThrottled: Boolean = false
+
+    fun loadVisibleCovers(recyclerView: RecyclerView) {
+        for (i in 0 until recyclerView.childCount) {
+            val child = recyclerView.getChildAt(i) ?: continue
+            val holder = recyclerView.getChildViewHolder(child) as? FileViewHolder ?: continue
+            holder.triggerCoverLoadIfNeeded()
+        }
+    }
 
     override fun submitList(list: List<WebDavFile>?) {
-        directoryCoverPath = list?.let { FolderCoverLoader.findPreferredCover(it)?.path }
+        val preferred = list?.let { FolderCoverLoader.findPreferredCover(it) }
+        directoryCoverPath = preferred?.path
+        directoryCoverSize = preferred?.size ?: -1L
         super.submitList(list)
     }
 
     override fun submitList(list: List<WebDavFile>?, commitCallback: Runnable?) {
-        directoryCoverPath = list?.let { FolderCoverLoader.findPreferredCover(it)?.path }
+        val preferred = list?.let { FolderCoverLoader.findPreferredCover(it) }
+        directoryCoverPath = preferred?.path
+        directoryCoverSize = preferred?.size ?: -1L
         super.submitList(list, commitCallback)
     }
 
@@ -82,6 +100,8 @@ class FileAdapter(
         private val fileSize: TextView = itemView.findViewById(R.id.fileSize)
         private var coverJob: Job? = null
         private var boundPath: String? = null
+        private var boundFile: WebDavFile? = null
+        private var coverLoaded: Boolean = false
 
         fun cancelCoverJob() {
             coverJob?.cancel()
@@ -91,6 +111,8 @@ class FileAdapter(
         fun bind(file: WebDavFile) {
             cancelCoverJob()
             boundPath = file.path
+            boundFile = file
+            coverLoaded = false
 
             fileName.text = file.name
             fileIcon.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -125,33 +147,63 @@ class FileAdapter(
             val expectedPath = file.path
             val audioCoverPath = if (file.isAudio) directoryCoverPath else null
             if (file.isDirectory || file.isImage || audioCoverPath != null) {
-                coverJob = coroutineScope.launch {
-                    val thumbFile = when {
-                        file.isDirectory -> folderCoverLoader.getCoverFile(expectedPath)
-                        file.isImage -> folderCoverLoader.getImageThumbnailFile(expectedPath)
-                        audioCoverPath != null -> folderCoverLoader.getImageThumbnailFile(audioCoverPath)
-                        else -> null
-                    } ?: return@launch
-
-                    if (boundPath != expectedPath || bindingAdapterPosition == RecyclerView.NO_POSITION) {
-                        return@launch
-                    }
-                    if (folderCover != null) {
-                        folderCover.visibility = View.VISIBLE
-                        fileIcon.visibility = View.GONE
-                        Glide.with(folderCover)
-                            .load(thumbFile)
-                            .centerCrop()
-                            .into(folderCover)
-                    } else {
-                        fileIcon.imageTintList = null
-                        fileIcon.scaleType = ImageView.ScaleType.CENTER_CROP
-                        Glide.with(fileIcon)
-                            .load(thumbFile)
-                            .centerCrop()
-                            .into(fileIcon)
-                    }
+                val cachedThumb = when {
+                    file.isDirectory -> folderCoverLoader.getCachedCoverIfReady(expectedPath)
+                    file.isImage -> folderCoverLoader.getCachedImageThumbnailIfReady(expectedPath)
+                    audioCoverPath != null -> folderCoverLoader.getCachedImageThumbnailIfReady(audioCoverPath)
+                    else -> null
                 }
+                if (cachedThumb != null) {
+                    applyThumbFile(cachedThumb)
+                    coverLoaded = true
+                } else if (!isScrollThrottled) {
+                    startCoverLoad(file, audioCoverPath)
+                }
+            }
+        }
+
+        fun triggerCoverLoadIfNeeded() {
+            if (coverLoaded || coverJob?.isActive == true) return
+            val file = boundFile ?: return
+            val audioCoverPath = if (file.isAudio) directoryCoverPath else null
+            if (file.isDirectory || file.isImage || audioCoverPath != null) {
+                startCoverLoad(file, audioCoverPath)
+            }
+        }
+
+        private fun startCoverLoad(file: WebDavFile, audioCoverPath: String?) {
+            val expectedPath = file.path
+            coverJob = coroutineScope.launch {
+                val thumbFile = when {
+                    file.isDirectory -> folderCoverLoader.getCoverFile(expectedPath)
+                    file.isImage -> folderCoverLoader.getImageThumbnailFile(expectedPath, file.size)
+                    audioCoverPath != null -> folderCoverLoader.getImageThumbnailFile(audioCoverPath, directoryCoverSize)
+                    else -> null
+                } ?: return@launch
+
+                if (boundPath != expectedPath || bindingAdapterPosition == RecyclerView.NO_POSITION) {
+                    return@launch
+                }
+                applyThumbFile(thumbFile)
+                coverLoaded = true
+            }
+        }
+
+        private fun applyThumbFile(thumbFile: java.io.File) {
+            if (folderCover != null) {
+                folderCover.visibility = View.VISIBLE
+                fileIcon.visibility = View.GONE
+                Glide.with(folderCover)
+                    .load(thumbFile)
+                    .centerCrop()
+                    .into(folderCover)
+            } else {
+                fileIcon.imageTintList = null
+                fileIcon.scaleType = ImageView.ScaleType.CENTER_CROP
+                Glide.with(fileIcon)
+                    .load(thumbFile)
+                    .centerCrop()
+                    .into(fileIcon)
             }
         }
     }

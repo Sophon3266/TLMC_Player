@@ -5,10 +5,18 @@ import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.remote.RemoteFileClient
 import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.util.ChineseComparator
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CancellationException
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,6 +42,7 @@ class AlistClient @Inject constructor(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val RAW_URL_TTL_MS = 10 * 60 * 1000L
+        private const val WEBVIEW_FALLBACK_TTL_MS = 5 * 60 * 1000L
     }
 
     private data class CachedRawUrl(
@@ -43,7 +52,10 @@ class AlistClient @Inject constructor(
 
     private val signCache = ConcurrentHashMap<String, String>()
     private val rawUrlCache = ConcurrentHashMap<String, CachedRawUrl>()
-    private val webViewApiHosts = ConcurrentHashMap<String, Boolean>()
+    private val inFlightRawUrls = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+    private val rawUrlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // 仅在 OkHttp 实测被 CF 拦截后短期记忆降级到 WebView，过期后重新探测 OkHttp
+    private val webViewApiHosts = ConcurrentHashMap<String, Long>()
     private val tokenMutex = Mutex()
 
     @Volatile
@@ -66,6 +78,7 @@ class AlistClient @Inject constructor(
     fun clearSessionCache() {
         signCache.clear()
         rawUrlCache.clear()
+        inFlightRawUrls.clear()
         webViewApiHosts.clear()
         cachedToken = null
         cachedTokenKey = null
@@ -75,7 +88,8 @@ class AlistClient @Inject constructor(
     fun onWebViewVerified(url: String) {
         val normalized = url.trimEnd('/')
         if (normalized.isNotEmpty()) {
-            webViewApiHosts[normalized] = true
+            // 验证通过后清除降级标记，优先让多线程 OkHttp 尝试并发请求
+            webViewApiHosts.remove(normalized)
         }
         webViewBridge.resetOrigin()
     }
@@ -156,8 +170,14 @@ class AlistClient @Inject constructor(
         val origin = baseUrl()
         val token = getCachedToken()
 
-        if (webViewApiHosts[origin] == true) {
-            val bridgeResp = webViewBridge.postJson(origin, endpointPath, payload, token)
+        val fallbackUntil = webViewApiHosts[origin]
+        if (fallbackUntil != null && fallbackUntil > System.currentTimeMillis()) {
+            val bridgeResp = try {
+                webViewBridge.postJson(origin, endpointPath, payload, token)
+            } catch (e: CloudflareChallengeException) {
+                webViewApiHosts.remove(origin)
+                throw e
+            }
             if (bridgeResp.status !in 200..299) {
                 throw Exception("HTTP ${bridgeResp.status}")
             }
@@ -188,8 +208,13 @@ class AlistClient @Inject constructor(
                 CookieManager.getInstance().getCookie(origin)
             }.getOrNull()
             if (!existingCookie.isNullOrBlank()) {
-                webViewApiHosts[origin] = true
-                val bridgeResp = webViewBridge.postJson(origin, endpointPath, payload, token)
+                webViewApiHosts[origin] = System.currentTimeMillis() + WEBVIEW_FALLBACK_TTL_MS
+                val bridgeResp = try {
+                    webViewBridge.postJson(origin, endpointPath, payload, token)
+                } catch (e: CloudflareChallengeException) {
+                    webViewApiHosts.remove(origin)
+                    throw e
+                }
                 if (bridgeResp.status !in 200..299) {
                     throw Exception("HTTP ${bridgeResp.status}")
                 }
@@ -381,9 +406,28 @@ class AlistClient @Inject constructor(
             if (cached != null && cached.expiresAtMs > System.currentTimeMillis()) {
                 return cached.url
             }
+        } else {
+            rawUrlCache.remove(normalizedPath)
         }
-        ensureToken(forceRefresh = false)
-        return fetchFileInfo(normalizedPath)
+
+        val newDeferred = CompletableDeferred<String?>()
+        val existing = inFlightRawUrls.putIfAbsent(normalizedPath, newDeferred)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        rawUrlScope.launch {
+            try {
+                ensureToken(forceRefresh = false)
+                val url = fetchFileInfo(normalizedPath)
+                newDeferred.complete(url)
+            } catch (_: Throwable) {
+                newDeferred.complete(null)
+            } finally {
+                inFlightRawUrls.remove(normalizedPath, newDeferred)
+            }
+        }
+        return newDeferred.await()
     }
 
     suspend fun resolveRawUrlForDirectUrl(url: HttpUrl): String? {
@@ -531,49 +575,96 @@ class AlistClient @Inject constructor(
 
     override suspend fun downloadToStream(
         path: String,
-        outputStream: OutputStream
+        outputStream: OutputStream,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            currentCoroutineContext().ensureActive()
             ensureToken(forceRefresh = false)
             val targetUrl = resolveTargetUrl(path, forceRefresh = false)
             val request = Request.Builder().url(targetUrl).get().build()
 
-            hostAwareClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    response.body?.byteStream()?.use { input ->
-                        outputStream.use { output ->
-                            input.copyTo(output, bufferSize = 8192)
-                        }
+            val call = hostAwareClient.newCall(request)
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+                call.cancel()
+            }
+            try {
+                call.execute().use { response ->
+                    if (response.isSuccessful) {
+                        copyStreamCancellable(response, outputStream, onProgress)
+                        return@withContext Result.success(Unit)
                     }
-                    return@runCatching Unit
+                    if (response.code == 403 || response.code == 503) {
+                        val errBody = response.body?.string()
+                        throwIfCloudflareChallenge(response, errBody)
+                    }
+                    if (response.code != 401 && response.code != 403) {
+                        throw Exception("HTTP ${response.code}: ${response.message}")
+                    }
                 }
-                if (response.code == 403 || response.code == 503) {
-                    val errBody = response.body?.string()
-                    throwIfCloudflareChallenge(response, errBody)
-                }
-                if (response.code != 401 && response.code != 403) {
-                    throw Exception("HTTP ${response.code}: ${response.message}")
-                }
+            } finally {
+                cancelHandle.dispose()
             }
 
+            currentCoroutineContext().ensureActive()
             val retryUrl = resolveTargetUrl(path, forceRefresh = true)
             val retryRequest = Request.Builder().url(retryUrl).get().build()
-            hostAwareClient.newCall(retryRequest).execute().use { retryResponse ->
-                if (!retryResponse.isSuccessful) {
-                    val errBody = if (retryResponse.code == 403 || retryResponse.code == 503) {
-                        retryResponse.body?.string()
-                    } else {
-                        null
+            val retryCall = hostAwareClient.newCall(retryRequest)
+            val retryCancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+                retryCall.cancel()
+            }
+            try {
+                retryCall.execute().use { retryResponse ->
+                    if (!retryResponse.isSuccessful) {
+                        val errBody = if (retryResponse.code == 403 || retryResponse.code == 503) {
+                            retryResponse.body?.string()
+                        } else {
+                            null
+                        }
+                        throwIfCloudflareChallenge(retryResponse, errBody)
+                        throw Exception("HTTP ${retryResponse.code}: ${retryResponse.message}")
                     }
-                    throwIfCloudflareChallenge(retryResponse, errBody)
-                    throw Exception("HTTP ${retryResponse.code}: ${retryResponse.message}")
+                    copyStreamCancellable(retryResponse, outputStream, onProgress)
                 }
-                retryResponse.body?.byteStream()?.use { input ->
-                    outputStream.use { output ->
-                        input.copyTo(output, bufferSize = 8192)
+            } finally {
+                retryCancelHandle.dispose()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun copyStreamCancellable(
+        response: Response,
+        outputStream: OutputStream,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?
+    ) {
+        val ctx = currentCoroutineContext()
+        val body = response.body ?: return
+        val totalBytes = body.contentLength()
+        var downloadedBytes = 0L
+        var lastReportAt = 0L
+        body.byteStream().use { input ->
+            outputStream.use { output ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    ctx.ensureActive()
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                    downloadedBytes += read
+                    if (onProgress != null) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastReportAt >= 500L) {
+                            lastReportAt = now
+                            onProgress(downloadedBytes, totalBytes)
+                        }
                     }
                 }
-                Unit
+                onProgress?.invoke(downloadedBytes, totalBytes)
             }
         }
     }

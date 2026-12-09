@@ -11,6 +11,7 @@ import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.model.toTrackRecords
 import com.tlmc.player.data.repository.ConfigManager
 import com.tlmc.player.data.repository.LibraryManager
+import com.tlmc.player.data.repository.OfflineManager
 import com.tlmc.player.data.repository.WebDavRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +30,8 @@ import kotlinx.coroutines.currentCoroutineContext
 class BrowserViewModel @Inject constructor(
     private val repository: WebDavRepository,
     private val configManager: ConfigManager,
-    private val libraryManager: LibraryManager
+    private val libraryManager: LibraryManager,
+    private val offlineManager: OfflineManager
 ) : ViewModel() {
 
     private val _files = MutableLiveData<List<WebDavFile>>(emptyList())
@@ -71,14 +73,15 @@ class BrowserViewModel @Inject constructor(
     companion object {
         private const val MAX_SEARCH_RESULTS = 200
         private const val MAX_CONCURRENT_REQUESTS = 32
+        private const val MAX_ALIST_CONCURRENT_REQUESTS = 5
     }
 
-    fun loadDirectory(path: String) {
+    fun loadDirectory(path: String, forceRefresh: Boolean = false) {
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
 
-            val result = repository.listFiles(path)
+            val result = repository.listFiles(path, forceRefresh = forceRefresh)
             result.onSuccess { files ->
                 _files.value = files
                 _directoryFiles.value = files
@@ -99,7 +102,7 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun refresh() {
-        _currentPath.value?.let { loadDirectory(it) }
+        _currentPath.value?.let { loadDirectory(it, forceRefresh = true) }
     }
 
     fun navigateUp(): Boolean {
@@ -144,9 +147,14 @@ class BrowserViewModel @Inject constructor(
         _searchStatus.value = "正在搜索..."
 
         val basePath = _currentPath.value ?: "/"
+        val maxConcurrent = if (configManager.getConfig().isAlist) {
+            MAX_ALIST_CONCURRENT_REQUESTS
+        } else {
+            MAX_CONCURRENT_REQUESTS
+        }
         val job = viewModelScope.launch {
             val results = mutableListOf<WebDavFile>()
-            val semaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
+            val semaphore = Semaphore(maxConcurrent)
             try {
                 searchRecursiveParallel(basePath, query.lowercase(), results, semaphore)
                 _searchStatus.value = "搜索完成，找到 ${results.size} 个结果"
@@ -218,9 +226,14 @@ class BrowserViewModel @Inject constructor(
     // ==================== Utility ====================
 
     fun downloadFileToLocal(file: WebDavFile, context: android.content.Context) {
-        viewModelScope.launch(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        var createdUri: android.net.Uri? = null
+        var createdLocalFile: java.io.File? = null
+
+        lateinit var downloadJob: Job
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
             com.tlmc.player.util.DownloadNotificationHelper.showProgress(
-                context = context,
+                context = appContext,
                 notificationId = com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE,
                 title = "正在下载：${file.name}",
                 content = "下载中...",
@@ -235,14 +248,16 @@ class BrowserViewModel @Inject constructor(
                         put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
                         put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/TLMC")
                     }
-                    val uri = context.contentResolver.insert(
+                    val uri = appContext.contentResolver.insert(
                         android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues
                     ) ?: run {
                         _downloadResult.postValue(Result.failure(Exception("无法创建下载文件")))
                         return@launch
                     }
-                    context.contentResolver.openOutputStream(uri)
+                    createdUri = uri
+                    appContext.contentResolver.openOutputStream(uri)
                         ?: run {
+                            runCatching { appContext.contentResolver.delete(uri, null, null) }
                             _downloadResult.postValue(Result.failure(Exception("无法打开输出流")))
                             return@launch
                         }
@@ -254,38 +269,91 @@ class BrowserViewModel @Inject constructor(
                     )
                     if (!dir.exists()) dir.mkdirs()
                     val localFile = java.io.File(dir, file.name)
+                    createdLocalFile = localFile
                     java.io.FileOutputStream(localFile)
                 }
 
-                val result = repository.downloadFileToStream(file.path, outputStream)
-                outputStream.close()
+                var lastSampleBytes = 0L
+                var lastSampleTimeMs = android.os.SystemClock.elapsedRealtime()
+                val result = repository.downloadFileToStream(
+                    path = file.path,
+                    outputStream = outputStream
+                ) { downloaded, streamTotal ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val deltaMs = (now - lastSampleTimeMs).coerceAtLeast(1L)
+                    val deltaBytes = (downloaded - lastSampleBytes).coerceAtLeast(0L)
+                    val speed = deltaBytes * 1000L / deltaMs
+                    lastSampleBytes = downloaded
+                    lastSampleTimeMs = now
+
+                    val total = if (streamTotal > 0L) streamTotal else file.size
+                    val percent = if (total > 0L) {
+                        ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    val transferInfo = com.tlmc.player.util.DownloadNotificationHelper.formatTransferContent(
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        speedBytesPerSec = speed
+                    )
+                    com.tlmc.player.util.DownloadNotificationHelper.showProgress(
+                        context = appContext,
+                        notificationId = com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE,
+                        title = "正在下载：${file.name}",
+                        content = transferInfo,
+                        progress = percent,
+                        max = 100,
+                        indeterminate = total <= 0L,
+                        expandedText = "文件：${file.name}\n进度：$percent% · $transferInfo"
+                    )
+                }
+                runCatching { outputStream.close() }
 
                 result.onSuccess {
                     com.tlmc.player.util.DownloadNotificationHelper.showCompleted(
-                        context = context,
+                        context = appContext,
                         notificationId = com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE,
                         title = "下载完成：${file.name}",
                         content = "已保存到 Download/TLMC/${file.name}"
                     )
                     _downloadResult.postValue(Result.success("Download/TLMC/${file.name}"))
                 }.onFailure { e ->
+                    createdUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+                    createdLocalFile?.let { runCatching { if (it.exists()) it.delete() } }
                     com.tlmc.player.util.DownloadNotificationHelper.showCompleted(
-                        context = context,
+                        context = appContext,
                         notificationId = com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE,
                         title = "下载失败：${file.name}",
                         content = e.message ?: "下载失败"
                     )
                     _downloadResult.postValue(Result.failure(e))
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                createdUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+                createdLocalFile?.let { runCatching { if (it.exists()) it.delete() } }
+                com.tlmc.player.util.DownloadNotificationHelper.cancel(
+                    appContext,
+                    com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE
+                )
+                throw e
             } catch (e: Exception) {
+                createdUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+                createdLocalFile?.let { runCatching { if (it.exists()) it.delete() } }
                 com.tlmc.player.util.DownloadNotificationHelper.showCompleted(
-                    context = context,
+                    context = appContext,
                     notificationId = com.tlmc.player.util.DownloadNotificationHelper.NOTIFICATION_ID_SINGLE,
                     title = "下载失败：${file.name}",
                     content = e.message ?: "下载失败"
                 )
                 _downloadResult.postValue(Result.failure(e))
+            } finally {
+                offlineManager.clearSingleDownload(downloadJob)
             }
+        }
+        offlineManager.registerSingleDownload(downloadJob) {
+            createdUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+            createdLocalFile?.let { runCatching { if (it.exists()) it.delete() } }
         }
     }
 

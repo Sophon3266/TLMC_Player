@@ -238,8 +238,20 @@ class BrowserActivity : AppCompatActivity() {
             updateFastScrollThumb()
         }
 
-        // Update thumb position on scroll
+        // Update thumb position on scroll and throttle cover fetching while flinging
         binding.recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                when (newState) {
+                    RecyclerView.SCROLL_STATE_SETTLING -> {
+                        fileAdapter.isScrollThrottled = true
+                    }
+                    RecyclerView.SCROLL_STATE_IDLE -> {
+                        fileAdapter.isScrollThrottled = false
+                        fileAdapter.loadVisibleCovers(recyclerView)
+                    }
+                }
+            }
+
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (!isDraggingScrollbar) {
                     updateFastScrollThumb()
@@ -252,6 +264,7 @@ class BrowserActivity : AppCompatActivity() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     isDraggingScrollbar = true
+                    fileAdapter.isScrollThrottled = true
                     binding.fastScrollThumb.isPressed = true
                     binding.swipeRefresh.isEnabled = false
                     handleScrollbarDrag(event.y)
@@ -263,6 +276,8 @@ class BrowserActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isDraggingScrollbar = false
+                    fileAdapter.isScrollThrottled = false
+                    fileAdapter.loadVisibleCovers(binding.recyclerView)
                     binding.fastScrollThumb.isPressed = false
                     binding.swipeRefresh.isEnabled = true
                     true

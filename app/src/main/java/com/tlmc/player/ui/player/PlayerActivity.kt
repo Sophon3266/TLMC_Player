@@ -80,6 +80,8 @@ class PlayerActivity : AppCompatActivity() {
     private var isSeeking = false
     private var eqDialog: AlertDialog? = null
     private var activePlaylistDialogRefresh: (() -> Unit)? = null
+    private var lastArtworkHash: Int = 0
+    private var lastLyricsTrackKey: String? = null
 
     // true when opened from CUE file (needs to load & set media items)
     private var isCueMode = false
@@ -387,11 +389,15 @@ class PlayerActivity : AppCompatActivity() {
         mediaController?.let { controller ->
             val position = controller.currentPosition
             val duration = controller.duration
-            if (duration > 0 && !isSeeking) {
+            val buffered = controller.bufferedPosition
+            if (duration > 0) {
                 binding.seekBar.max = duration.toInt()
-                binding.seekBar.progress = position.toInt()
-                binding.currentTime.text = formatTime(position)
-                binding.totalTime.text = formatTime(duration)
+                binding.seekBar.secondaryProgress = buffered.coerceIn(0L, duration).toInt()
+                if (!isSeeking) {
+                    binding.seekBar.progress = position.coerceIn(0L, duration).toInt()
+                    binding.currentTime.text = formatTime(position)
+                    binding.totalTime.text = formatTime(duration)
+                }
             }
             // Update lyrics highlight
             updateLyricsPosition(position)
@@ -419,13 +425,18 @@ class PlayerActivity : AppCompatActivity() {
             binding.trackArtist.visibility = if (artist.isNotEmpty()) View.VISIBLE else View.GONE
             binding.trackArtist.isSelected = true
 
-            val artwork = ArtworkUtils.decodeArtwork(mediaItem?.mediaMetadata?.artworkData)
-            if (artwork != null) {
-                binding.albumArtwork.setImageBitmap(artwork)
-                binding.albumArtwork.visibility = View.VISIBLE
-            } else {
-                binding.albumArtwork.setImageDrawable(null)
-                binding.albumArtwork.visibility = View.GONE
+            val artworkBytes = mediaItem?.mediaMetadata?.artworkData
+            val artworkHash = artworkBytes?.contentHashCode() ?: 0
+            if (artworkHash != lastArtworkHash) {
+                lastArtworkHash = artworkHash
+                val artwork = ArtworkUtils.decodeArtwork(artworkBytes)
+                if (artwork != null) {
+                    binding.albumArtwork.setImageBitmap(artwork)
+                    binding.albumArtwork.visibility = View.VISIBLE
+                } else {
+                    binding.albumArtwork.setImageDrawable(null)
+                    binding.albumArtwork.visibility = View.GONE
+                }
             }
 
             // Update toolbar title
@@ -436,8 +447,15 @@ class PlayerActivity : AppCompatActivity() {
             // Highlight current track in list (CUE mode)
             trackAdapter.setCurrentTrack(controller.currentMediaItemIndex)
 
-            // Load lyrics for current track
-            viewModel.loadLyricsFromMediaItem(mediaItem)
+            // 仅在曲目切换时重新拉取歌词与重置缓冲条，避免 metadata 补全触发重复网络请求
+            val lyricsKey = mediaItem?.let {
+                "${it.mediaId}|${it.localConfiguration?.uri}|${it.clippingConfiguration.startPositionMs}"
+            }
+            if (lyricsKey != lastLyricsTrackKey) {
+                lastLyricsTrackKey = lyricsKey
+                binding.seekBar.secondaryProgress = 0
+                viewModel.loadLyricsFromMediaItem(mediaItem)
+            }
 
             updateFavoriteButton(mediaItem)
             updateAudioFormatInfo(controller.currentTracks)

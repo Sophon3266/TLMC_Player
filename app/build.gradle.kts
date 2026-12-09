@@ -24,6 +24,8 @@ android {
         targetSdk = 34
         versionCode = 10100
         versionName = "1.1.0"
+        val disableDebugLog = project.findProperty("disableDebugLog")?.toString()?.toBoolean() ?: false
+        buildConfigField("boolean", "ENABLE_DEBUG_LOG", if (disableDebugLog) "false" else "true")
     }
 
     signingConfigs {
@@ -43,8 +45,8 @@ android {
         create("tlmc") {
             dimension = "variant"
             applicationId = "com.tlmc.player"
-            versionCode = 10103
-            versionName = "1.1.3"
+            versionCode = 10104
+            versionName = "1.1.4"
             buildConfigField("boolean", "ENABLE_NOTIFICATIONS", "true")
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")

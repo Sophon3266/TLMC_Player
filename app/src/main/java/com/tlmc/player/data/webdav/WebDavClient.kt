@@ -3,7 +3,11 @@ package com.tlmc.player.data.webdav
 import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.remote.RemoteFileClient
 import com.tlmc.player.data.repository.ConfigManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
@@ -153,9 +157,15 @@ class WebDavClient @Inject constructor(
         }
     }
 
-    override suspend fun downloadToStream(path: String, outputStream: OutputStream): Result<Unit> =
+    override suspend fun downloadToStream(
+        path: String,
+        outputStream: OutputStream,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)?
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
+                val ctx = currentCoroutineContext()
+                ctx.ensureActive()
                 val url = buildUrl(path)
                 val request = Request.Builder()
                     .url(url)
@@ -163,19 +173,49 @@ class WebDavClient @Inject constructor(
                     .header("Authorization", getAuthHeader())
                     .build()
 
-                val response = okHttpClient.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(
-                        Exception("HTTP ${response.code}: ${response.message}")
-                    )
+                val call = okHttpClient.newCall(request)
+                val cancelHandle = ctx.job.invokeOnCompletion {
+                    call.cancel()
                 }
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            return@withContext Result.failure(
+                                Exception("HTTP ${response.code}: ${response.message}")
+                            )
+                        }
 
-                response.body?.byteStream()?.use { input ->
-                    outputStream.use { output ->
-                        input.copyTo(output, bufferSize = 8192)
+                        val body = response.body
+                        val totalBytes = body?.contentLength() ?: -1L
+                        var downloadedBytes = 0L
+                        var lastReportAt = 0L
+                        body?.byteStream()?.use { input ->
+                            outputStream.use { output ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    ctx.ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    output.write(buffer, 0, read)
+                                    downloadedBytes += read
+                                    if (onProgress != null) {
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - lastReportAt >= 500L) {
+                                            lastReportAt = now
+                                            onProgress(downloadedBytes, totalBytes)
+                                        }
+                                    }
+                                }
+                                onProgress?.invoke(downloadedBytes, totalBytes)
+                            }
+                        }
                     }
+                } finally {
+                    cancelHandle.dispose()
                 }
                 Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }

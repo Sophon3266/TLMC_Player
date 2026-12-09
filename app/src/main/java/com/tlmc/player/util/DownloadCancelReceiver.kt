@@ -22,8 +22,13 @@ class DownloadCancelReceiver : BroadcastReceiver() {
             EXTRA_NOTIFICATION_ID,
             DownloadNotificationHelper.NOTIFICATION_ID_BATCH
         )
-        if (notificationId == DownloadNotificationHelper.NOTIFICATION_ID_BATCH) {
-            offlineManager.cancelDownload()
+        when (notificationId) {
+            DownloadNotificationHelper.NOTIFICATION_ID_BATCH -> {
+                offlineManager.cancelDownload(fromNotification = true)
+            }
+            DownloadNotificationHelper.NOTIFICATION_ID_SINGLE -> {
+                offlineManager.cancelSingleDownload()
+            }
         }
         DownloadNotificationHelper.cancel(context, notificationId)
     }

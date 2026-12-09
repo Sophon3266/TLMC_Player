@@ -12,7 +12,11 @@ interface RemoteFileClient {
         startByte: Long,
         endByteInclusive: Long
     ): Result<ByteArray>
-    suspend fun downloadToStream(path: String, outputStream: OutputStream): Result<Unit>
+    suspend fun downloadToStream(
+        path: String,
+        outputStream: OutputStream,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): Result<Unit>
     fun getAuthenticatedUrl(path: String): String
     fun getOkHttpClientWithAuth(): OkHttpClient
 }

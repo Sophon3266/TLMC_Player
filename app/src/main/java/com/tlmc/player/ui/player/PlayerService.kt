@@ -23,7 +23,9 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.util.EventLogger
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaNotification
@@ -94,8 +96,10 @@ class PlayerService : MediaSessionService() {
     private val artworkLoading = HashSet<String>()
     private val flacMetadataCache = HashMap<String, FlacMetadata?>()
     private val flacMetadataLoading = HashSet<String>()
-    private val flacMetadataSemaphore = Semaphore(4)
+    private val flacMetadataSemaphore = Semaphore(1)
     private val coverNames = setOf("cover", "folder", "front", "album", "albumart", "artwork")
+    @Volatile
+    private var lastSavedQueueSignature: Int = 0
     private val handler = Handler(Looper.getMainLooper())
     private val saveProgressRunnable = object : Runnable {
         override fun run() {
@@ -116,6 +120,8 @@ class PlayerService : MediaSessionService() {
     }
     private var skipNextAutomaticPositionRestore = false
     private var playbackRecoveryAttempts = 0
+    private var lastWatchdogBufferedPosMs = -1L
+    private var lastWatchdogMediaItemIndex = -1
     private val recoveryRunnable = Runnable { retryPlayback() }
     private val bufferingWatchdog = Runnable { recoverStuckBuffering() }
 
@@ -220,8 +226,18 @@ class PlayerService : MediaSessionService() {
 
         val handleAudioFocus = !configManager.isParallelAudioPlayback()
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                30_000, // minBufferMs
+                60_000, // maxBufferMs
+                2_500,  // bufferForPlaybackMs
+                5_000   // bufferForPlaybackAfterRebufferMs
+            )
+            .build()
+
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, handleAudioFocus)
             .setHandleAudioBecomingNoisy(true)
             // 后台播放（息屏/切换应用）时保持 CPU 与网络唤醒
@@ -229,6 +245,10 @@ class PlayerService : MediaSessionService() {
             .setSeekBackIncrementMs(15_000L)
             .setSeekForwardIncrementMs(30_000L)
             .build()
+
+        if (BuildConfig.DEBUG && BuildConfig.ENABLE_DEBUG_LOG) {
+            player.addAnalyticsListener(EventLogger("TLMC_Exo"))
+        }
 
         player.addListener(object : Player.Listener {
             @OptIn(UnstableApi::class)
@@ -238,6 +258,7 @@ class PlayerService : MediaSessionService() {
 
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
                 saveQueueState(player)
+                prewarmAlistRawUrls(player)
                 requestFlacMetadata(player)
             }
 
@@ -252,7 +273,8 @@ class PlayerService : MediaSessionService() {
                 if (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) {
                     scheduleBufferingWatchdog()
                 }
-                savePlaybackState(player)
+                savePlaybackState(player, includeQueue = true)
+                prewarmAlistRawUrls(player)
                 requestArtwork(player)
                 requestFlacMetadata(player)
             }
@@ -497,19 +519,33 @@ class PlayerService : MediaSessionService() {
     }
 
     private fun scheduleBufferingWatchdog() {
+        val player = mediaSession?.player
+        lastWatchdogBufferedPosMs = player?.bufferedPosition ?: -1L
+        lastWatchdogMediaItemIndex = player?.currentMediaItemIndex ?: -1
         handler.removeCallbacks(bufferingWatchdog)
         handler.postDelayed(bufferingWatchdog, STUCK_BUFFERING_TIMEOUT_MS)
     }
 
     /**
-     * 卡在缓冲状态超过阈值时，用当前播放位置重建播放列表并重新准备媒体源，
-     * 相当于自动完成“手动点一下恢复”的操作。
+     * 卡在缓冲状态超过阈值且缓冲位置毫无进展时，重建播放列表并重新准备媒体源；
+     * 若缓冲位置仍在持续增长（如慢网速加载高码率 FLAC），则顺延超时避免打断下载。
      */
     private fun recoverStuckBuffering() {
         val player = mediaSession?.player ?: return
         if (!player.playWhenReady || player.mediaItemCount == 0) return
         if (player.playbackState != Player.STATE_BUFFERING) return
         if (playbackRecoveryAttempts >= MAX_PLAYBACK_RECOVERY_ATTEMPTS) return
+
+        val currentIdx = player.currentMediaItemIndex
+        val currentBuffered = player.bufferedPosition
+        if (currentIdx == lastWatchdogMediaItemIndex &&
+            lastWatchdogBufferedPosMs >= 0L &&
+            currentBuffered > lastWatchdogBufferedPosMs
+        ) {
+            lastWatchdogBufferedPosMs = currentBuffered
+            handler.postDelayed(bufferingWatchdog, STUCK_BUFFERING_TIMEOUT_MS)
+            return
+        }
 
         playbackRecoveryAttempts++
         val index = player.currentMediaItemIndex.coerceAtLeast(0)
@@ -643,16 +679,48 @@ class PlayerService : MediaSessionService() {
         }
     }
 
+    private fun prewarmAlistRawUrls(player: Player) {
+        val currentConfig = configManager.getConfig()
+        if (!currentConfig.isAlist) return
+        val configuredHost = currentConfig.url.toHttpUrlOrNull()?.host ?: return
+        val currentIndex = player.currentMediaItemIndex
+        if (currentIndex < 0 || currentIndex >= player.mediaItemCount) return
+
+        val candidateUris = ArrayList<String>(2)
+        player.getMediaItemAt(currentIndex).localConfiguration?.uri?.toString()?.let { candidateUris.add(it) }
+        val nextIndex = currentIndex + 1
+        if (nextIndex < player.mediaItemCount) {
+            player.getMediaItemAt(nextIndex).localConfiguration?.uri?.toString()?.let { candidateUris.add(it) }
+        }
+        val distinctHttpUrls = candidateUris
+            .distinct()
+            .mapNotNull { it.toHttpUrlOrNull() }
+            .filter {
+                it.host.equals(configuredHost, ignoreCase = true) &&
+                    it.encodedPath.startsWith("/d/")
+            }
+        if (distinctHttpUrls.isEmpty()) return
+
+        artworkScope.launch {
+            for (httpUrl in distinctHttpUrls) {
+                runCatching { alistClient.resolveRawUrlForDirectUrl(httpUrl) }
+            }
+        }
+    }
+
     private suspend fun loadRemoteCover(directory: String): ByteArray? {
         val files = repository.listFiles(directory).getOrNull() ?: return null
         val cover = files
             .filter {
                 it.isImage &&
-                    it.nameWithoutExtension.lowercase(Locale.ROOT) in coverNames
+                    it.nameWithoutExtension.lowercase(Locale.ROOT) in coverNames &&
+                    (it.size <= 0L || it.size <= MAX_REMOTE_COVER_BYTES)
             }
             .sortedBy { it.name.lowercase(Locale.ROOT) }
             .firstOrNull() ?: return null
-        return repository.downloadFile(cover.path).getOrNull()
+        val bytes = repository.downloadFile(cover.path).getOrNull() ?: return null
+        if (bytes.size > MAX_REMOTE_COVER_BYTES) return null
+        return bytes
     }
 
     private fun applyArtwork(
@@ -682,22 +750,21 @@ class PlayerService : MediaSessionService() {
     // ==================== FLAC Metadata ====================
 
     /**
-     * 为播放列表中的非 CUE FLAC 曲目异步提取内嵌曲名、歌手与专辑信息，
-     * 使播放列表与播放界面优先显示内嵌标签而非文件名；若无内嵌曲名则保留文件名。
+     * 仅异步提取当前曲目及下一首非 CUE FLAC 的内嵌标签，避免列表较大时并发拉取文件头
+     * 抢占正在播放的音频流带宽与主线程刷新。
      */
     private fun requestFlacMetadata(player: Player) {
         val count = player.mediaItemCount
         if (count == 0) return
 
         val currentIdx = player.currentMediaItemIndex
-        val orderedIndices = buildList {
+        val targetIndices = buildList {
             if (currentIdx in 0 until count) add(currentIdx)
-            for (i in 0 until count) {
-                if (i != currentIdx) add(i)
-            }
+            val nextIdx = currentIdx + 1
+            if (nextIdx in 0 until count) add(nextIdx)
         }
 
-        for (index in orderedIndices) {
+        for (index in targetIndices) {
             val mediaItem = player.getMediaItemAt(index)
             if (isCueClippedItem(mediaItem)) continue
             if (mediaItem.mediaMetadata.extras?.getBoolean(KEY_FLAC_METADATA_RESOLVED, false) == true) continue
@@ -827,8 +894,10 @@ class PlayerService : MediaSessionService() {
         )
     }
 
-    private fun savePlaybackState(player: Player) {
-        saveQueueState(player)
+    private fun savePlaybackState(player: Player, includeQueue: Boolean = false) {
+        if (includeQueue) {
+            saveQueueState(player)
+        }
 
         val mediaItem = player.currentMediaItem ?: return
         val playbackKey = mediaItem.toPlaybackKey()
@@ -840,20 +909,27 @@ class PlayerService : MediaSessionService() {
 
     private fun saveQueueState(player: Player) {
         if (player.mediaItemCount == 0) {
+            lastSavedQueueSignature = 0
             configManager.clearAudioQueueState()
             return
         }
 
-        val items = buildList {
+        val currentIndex = player.currentMediaItemIndex.coerceAtLeast(0)
+        val items = buildList(player.mediaItemCount) {
             for (index in 0 until player.mediaItemCount) {
                 add(player.getMediaItemAt(index).toSavedAudioItem())
             }
         }
+        val signature = items.hashCode() * 31 + currentIndex
+        if (signature == lastSavedQueueSignature) return
+        lastSavedQueueSignature = signature
 
-        configManager.saveAudioQueueState(
-            items = items,
-            currentIndex = player.currentMediaItemIndex.coerceAtLeast(0)
-        )
+        artworkScope.launch {
+            configManager.saveAudioQueueState(
+                items = items,
+                currentIndex = currentIndex
+            )
+        }
     }
 
     private fun restoreQueueState(player: ExoPlayer) {
@@ -966,8 +1042,9 @@ class PlayerService : MediaSessionService() {
         private const val POSITION_RESTORE_END_MARGIN_MS = 5_000L
         private const val MAX_PLAYBACK_RECOVERY_ATTEMPTS = 3
         private const val PLAYBACK_RECOVERY_DELAY_MS = 1_500L
-        private const val STUCK_BUFFERING_TIMEOUT_MS = 20_000L
+        private const val STUCK_BUFFERING_TIMEOUT_MS = 35_000L
         private const val KEY_FLAC_METADATA_RESOLVED = "tlmc_flac_metadata_resolved"
+        private const val MAX_REMOTE_COVER_BYTES = 3L * 1024L * 1024L
     }
 }
 

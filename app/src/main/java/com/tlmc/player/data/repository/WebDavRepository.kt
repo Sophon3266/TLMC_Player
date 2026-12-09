@@ -1,12 +1,19 @@
 package com.tlmc.player.data.repository
 
+import android.util.LruCache
 import com.tlmc.player.data.alist.AlistClient
 import com.tlmc.player.data.model.CueSheet
 import com.tlmc.player.data.model.LrcLine
 import com.tlmc.player.data.model.WebDavFile
 import com.tlmc.player.data.remote.RemoteFileClient
 import com.tlmc.player.data.webdav.WebDavClient
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 import com.tlmc.player.util.CueParser
 import com.tlmc.player.util.EncodingDetector
 import com.tlmc.player.util.FlacCueExtractor
@@ -21,11 +28,40 @@ class WebDavRepository @Inject constructor(
     private val alistClient: AlistClient,
     private val configManager: ConfigManager
 ) {
+    companion object {
+        private const val DIR_CACHE_TTL_MS = 45_000L
+        private const val DIR_CACHE_MAX_ENTRIES = 128
+    }
+
+    private data class CachedDir(
+        val files: List<WebDavFile>,
+        val expiresAtMs: Long
+    )
+
+    private val dirCache = LruCache<String, CachedDir>(DIR_CACHE_MAX_ENTRIES)
+    private val inFlightList = ConcurrentHashMap<String, CompletableDeferred<Result<List<WebDavFile>>>>()
+    private val listScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private fun activeClient(): RemoteFileClient {
         return if (configManager.getConfig().isAlist) alistClient else webDavClient
     }
 
+    private fun normalizeDirPath(path: String): String {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty() || trimmed == "/") return "/"
+        val withLeading = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        return withLeading.trimEnd('/').ifEmpty { "/" }
+    }
+
+    private fun dirCacheKey(path: String): String {
+        val config = configManager.getConfig()
+        val normalized = normalizeDirPath(path)
+        return "${config.type.name}|${config.url.trimEnd('/')}|$normalized"
+    }
+
     fun clearSourceCaches() {
+        dirCache.evictAll()
+        inFlightList.clear()
         alistClient.clearSessionCache()
     }
 
@@ -33,16 +69,53 @@ class WebDavRepository @Inject constructor(
         alistClient.onWebViewVerified(url)
     }
 
-    suspend fun listFiles(path: String): Result<List<WebDavFile>> {
-        return activeClient().listFiles(path)
+    suspend fun listFiles(path: String, forceRefresh: Boolean = false): Result<List<WebDavFile>> {
+        val cacheKey = dirCacheKey(path)
+        if (!forceRefresh) {
+            val cached = dirCache.get(cacheKey)
+            if (cached != null && cached.expiresAtMs > System.currentTimeMillis()) {
+                return Result.success(cached.files)
+            }
+        } else {
+            dirCache.remove(cacheKey)
+        }
+
+        val newDeferred = CompletableDeferred<Result<List<WebDavFile>>>()
+        val existing = inFlightList.putIfAbsent(cacheKey, newDeferred)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        val client = activeClient()
+        listScope.launch {
+            try {
+                val result = client.listFiles(path)
+                result.onSuccess { files ->
+                    dirCache.put(
+                        cacheKey,
+                        CachedDir(files = files, expiresAtMs = System.currentTimeMillis() + DIR_CACHE_TTL_MS)
+                    )
+                }
+                newDeferred.complete(result)
+            } catch (t: Throwable) {
+                newDeferred.complete(Result.failure(t))
+            } finally {
+                inFlightList.remove(cacheKey, newDeferred)
+            }
+        }
+        return newDeferred.await()
     }
 
     suspend fun downloadFile(path: String): Result<ByteArray> {
         return activeClient().downloadFile(path)
     }
 
-    suspend fun downloadFileToStream(path: String, outputStream: OutputStream): Result<Unit> {
-        return activeClient().downloadToStream(path, outputStream)
+    suspend fun downloadFileToStream(
+        path: String,
+        outputStream: OutputStream,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): Result<Unit> {
+        return activeClient().downloadToStream(path, outputStream, onProgress)
     }
 
     suspend fun downloadTextFile(path: String): Result<String> {
@@ -187,9 +260,13 @@ class WebDavRepository @Inject constructor(
      * Returns the LRC path if found, null otherwise.
      */
     suspend fun findMatchingLrcPath(audioFileName: String, directoryPath: String): String? {
+        val dirFiles = listFiles(directoryPath).getOrNull()
+        if (dirFiles != null) {
+            return findMatchingLrcInList(audioFileName, dirFiles)?.path
+        }
         val baseName = audioFileName.substringBeforeLast('.')
         val lrcPath = "${directoryPath.trimEnd('/')}/$baseName.lrc"
-        // Try to download a small part to see if the file exists
+        // 目录列表获取失败时退回直接探测
         return try {
             val result = activeClient().downloadFile(lrcPath)
             if (result.isSuccess) lrcPath else null
